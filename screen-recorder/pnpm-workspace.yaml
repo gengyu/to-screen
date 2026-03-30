@@ -1,0 +1,6 @@
+ignoredBuiltDependencies:
+  - '@nestjs/core'
+  - cpu-features
+  - robotjs
+  - sharp
+  - ssh2

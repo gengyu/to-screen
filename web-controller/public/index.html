@@ -1,0 +1,1285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>远程屏幕控制</title>
+    <style>
+        :root {
+            --bg: #0b1220;
+            --panel: rgba(15, 23, 42, 0.88);
+            --panel-strong: rgba(15, 23, 42, 0.96);
+            --border: rgba(148, 163, 184, 0.2);
+            --border-strong: rgba(148, 163, 184, 0.3);
+            --text: #e5eefb;
+            --muted: #94a3b8;
+            --accent: #38bdf8;
+            --accent-strong: #0ea5e9;
+            --ok: #22c55e;
+            --danger: #ef4444;
+            --shadow: 0 24px 80px rgba(2, 6, 23, 0.45);
+        }
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        html {
+            height: 100%;
+            overflow: hidden;
+        }
+        body {
+            font-family: 'SF Pro Display', 'Segoe UI', sans-serif;
+            background:
+                radial-gradient(circle at top, rgba(56, 189, 248, 0.12), transparent 30%),
+                radial-gradient(circle at 80% 20%, rgba(59, 130, 246, 0.16), transparent 28%),
+                linear-gradient(180deg, #0f172a 0%, #020617 100%);
+            color: var(--text);
+            min-height: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        .header {
+            background: var(--panel);
+            backdrop-filter: blur(18px);
+            padding: 1rem 1.5rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid var(--border);
+        }
+        .header h1 {
+            font-size: 1.1rem;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+        }
+        .status {
+            display: flex;
+            align-items: center;
+            gap: 0.6rem;
+            font-size: 0.875rem;
+            color: var(--muted);
+        }
+        .status-dot {
+            width: 9px;
+            height: 9px;
+            border-radius: 50%;
+            background: var(--danger);
+            transition: background 0.3s;
+            box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.15);
+        }
+        .status-dot.connected {
+            background: var(--ok);
+            box-shadow: 0 0 0 4px rgba(34, 197, 94, 0.18);
+        }
+        .main {
+            flex: 1;
+            display: flex;
+            justify-content: center;
+            align-items: stretch;
+            padding: 1rem 1.25rem 0;
+            position: relative;
+            min-height: 0;
+        }
+        .screen-container {
+            position: relative;
+            background: rgba(2, 6, 23, 0.68);
+            border-radius: 22px 22px 0 0;
+            overflow: hidden;
+            box-shadow: var(--shadow);
+            border: 1px solid var(--border);
+            width: min(100%, 1800px);
+            flex: 1;
+            min-width: 0;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+        }
+        .screen-viewport {
+            flex: 1;
+            min-width: 0;
+            min-height: 0;
+            overflow: auto;
+            overscroll-behavior: contain;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(148, 163, 184, 0.55) rgba(15, 23, 42, 0.35);
+            background:
+                linear-gradient(180deg, rgba(15, 23, 42, 0.18), rgba(15, 23, 42, 0.08)),
+                radial-gradient(circle at center, rgba(148, 163, 184, 0.08) 0, rgba(148, 163, 184, 0.02) 1px, transparent 1px);
+            background-size: auto, 18px 18px;
+        }
+        .screen-viewport::-webkit-scrollbar {
+            width: 12px;
+            height: 12px;
+        }
+        .screen-viewport::-webkit-scrollbar-track {
+            background: rgba(15, 23, 42, 0.42);
+        }
+        .screen-viewport::-webkit-scrollbar-thumb {
+            background: rgba(148, 163, 184, 0.45);
+            border-radius: 999px;
+            border: 3px solid rgba(15, 23, 42, 0.42);
+        }
+        .screen-viewport::-webkit-scrollbar-thumb:hover {
+            background: rgba(148, 163, 184, 0.62);
+        }
+        .screen-scroll-area {
+            min-width: 100%;
+            min-height: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 2rem;
+        }
+        .screen-stage {
+            position: relative;
+            flex: none;
+        }
+        .screen-surface {
+            position: relative;
+            transform-origin: top left;
+            will-change: transform;
+            box-shadow: 0 18px 44px rgba(2, 6, 23, 0.6);
+            border-radius: 14px;
+            overflow: hidden;
+        }
+        #screenCanvas {
+            display: block;
+            cursor: none;
+            image-rendering: auto;
+            background: #020617;
+        }
+        .virtual-cursor {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 18px;
+            height: 24px;
+            pointer-events: none;
+            opacity: 0;
+            transform: translate(-3px, -2px);
+            transition: opacity 120ms ease;
+            z-index: 2;
+        }
+        .virtual-cursor.visible {
+            opacity: 1;
+        }
+        .virtual-cursor::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            clip-path: polygon(0 0, 0 78%, 22% 60%, 40% 100%, 56% 92%, 39% 54%, 72% 54%);
+            background: #ffffff;
+            border: 1px solid rgba(17, 24, 39, 0.9);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+        }
+        .virtual-cursor.clicking::before {
+            background: #60a5fa;
+        }
+        .controls {
+            background: var(--panel);
+            backdrop-filter: blur(18px);
+            padding: 1rem 1.25rem 1.1rem;
+            border-top: 1px solid var(--border);
+            display: flex;
+            justify-content: center;
+            gap: 1rem;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+        .panel {
+            background: var(--panel);
+            backdrop-filter: blur(18px);
+            border-bottom: 1px solid var(--border);
+            padding: 1rem 1.5rem;
+        }
+        .panel-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+        }
+        .panel-title {
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+            min-width: 0;
+        }
+        .panel-title h2 {
+            font-size: 0.98rem;
+            font-weight: 600;
+        }
+        .panel-title p {
+            color: var(--muted);
+            font-size: 0.82rem;
+        }
+        .panel-body {
+            margin-top: 0.9rem;
+        }
+        .panel.collapsed .panel-body {
+            display: none;
+        }
+        .ssh-form {
+            display: flex;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+            align-items: end;
+        }
+        .field {
+            display: flex;
+            flex-direction: column;
+            gap: 0.35rem;
+            min-width: 140px;
+        }
+        .field label {
+            font-size: 0.8rem;
+            color: var(--muted);
+        }
+        .field input {
+            background: rgba(15, 23, 42, 0.84);
+            color: var(--text);
+            border: 1px solid var(--border-strong);
+            border-radius: 10px;
+            padding: 0.55rem 0.75rem;
+            outline: none;
+        }
+        .field input:focus {
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+        }
+        .panel-hint {
+            margin-top: 0.75rem;
+            color: var(--muted);
+            font-size: 0.85rem;
+        }
+        .stats {
+            display: flex;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+        .diagnostics-panel {
+            width: 100%;
+            display: none;
+            padding: 0.85rem 1rem;
+            border-radius: 12px;
+            background: rgba(15, 23, 42, 0.88);
+            color: #d1d5db;
+            font-size: 0.875rem;
+            line-height: 1.55;
+            border: 1px solid var(--border);
+        }
+        .diagnostics-panel.visible {
+            display: block;
+        }
+        .diagnostics-panel ul {
+            margin: 0.5rem 0 0;
+            padding-left: 1.1rem;
+        }
+        .diagnostics-panel li + li {
+            margin-top: 0.35rem;
+        }
+        .zoom-controls {
+            display: flex;
+            gap: 0.5rem;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .btn {
+            background: linear-gradient(180deg, var(--accent), var(--accent-strong));
+            color: white;
+            border: none;
+            padding: 0.55rem 1rem;
+            border-radius: 999px;
+            cursor: pointer;
+            font-size: 0.875rem;
+            transition: transform 0.18s ease, filter 0.18s ease, background 0.18s ease;
+            box-shadow: 0 10px 24px rgba(14, 165, 233, 0.22);
+        }
+        .btn:hover {
+            filter: brightness(1.06);
+            transform: translateY(-1px);
+        }
+        .btn:disabled {
+            background: rgba(100, 116, 139, 0.52);
+            cursor: not-allowed;
+            box-shadow: none;
+            transform: none;
+            filter: none;
+        }
+        .btn-secondary {
+            background: rgba(30, 41, 59, 0.9);
+            color: var(--text);
+            border: 1px solid var(--border);
+            box-shadow: none;
+        }
+        .btn-secondary.active {
+            background: rgba(14, 165, 233, 0.18);
+            border-color: rgba(56, 189, 248, 0.5);
+            color: #dff6ff;
+        }
+        .info {
+            background: rgba(30, 41, 59, 0.88);
+            padding: 0.5rem 0.95rem;
+            border-radius: 999px;
+            font-size: 0.875rem;
+            color: var(--muted);
+            border: 1px solid rgba(148, 163, 184, 0.16);
+        }
+        .overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: rgba(0, 0, 0, 0.7);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 10;
+        }
+        .overlay.hidden {
+            display: none;
+        }
+        .overlay-text {
+            font-size: 1.125rem;
+            color: #dbeafe;
+        }
+        .window-exit {
+            position: fixed;
+            top: 1rem;
+            right: 1rem;
+            z-index: 40;
+            display: none;
+            box-shadow: 0 14px 34px rgba(2, 6, 23, 0.4);
+        }
+        body.window-mode .header,
+        body.window-mode .panel,
+        body.window-mode .controls {
+            display: none;
+        }
+        body.window-mode .window-exit {
+            display: inline-flex;
+        }
+        body.window-mode .main {
+            padding: 0;
+        }
+        body.window-mode .screen-container {
+            width: 100%;
+            border-radius: 0;
+            border-left: 0;
+            border-right: 0;
+            border-bottom: 0;
+        }
+        body.window-mode .screen-scroll-area {
+            padding: 1rem;
+        }
+        @media (max-width: 768px) {
+            .header,
+            .controls,
+            .main {
+                padding: 1rem;
+            }
+            .header {
+                flex-direction: column;
+                gap: 0.75rem;
+            }
+            .screen-scroll-area {
+                padding: 1rem;
+            }
+            .controls {
+                gap: 0.75rem;
+            }
+            .zoom-controls,
+            .stats {
+                width: 100%;
+                justify-content: center;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>远程屏幕控制</h1>
+        <div class="status">
+            <span class="status-dot" id="statusDot"></span>
+            <span id="statusText">未连接</span>
+        </div>
+    </div>
+
+    <button class="btn btn-secondary window-exit" id="windowExitBtn" type="button">退出全窗口</button>
+
+    <div class="panel">
+        <div class="panel-header">
+            <div class="panel-title">
+                <h2>SSH 设置</h2>
+                <p id="sshSummary">SSH 未配置，密码不会写入配置文件或浏览器存储。</p>
+            </div>
+            <button class="btn btn-secondary" type="button" id="sshCollapseBtn" disabled>收起</button>
+        </div>
+        <div class="panel-body" id="sshPanelBody">
+            <form class="ssh-form" id="sshForm">
+                <div class="field">
+                    <label for="sshHost">SSH 主机</label>
+                    <input id="sshHost" type="text" placeholder="example.com">
+                </div>
+                <div class="field">
+                    <label for="sshPort">SSH 端口</label>
+                    <input id="sshPort" type="number" placeholder="22" value="22">
+                </div>
+                <div class="field">
+                    <label for="sshUsername">SSH 用户名</label>
+                    <input id="sshUsername" type="text" placeholder="root">
+                </div>
+                <div class="field">
+                    <label for="sshPassword">SSH 密码</label>
+                    <input id="sshPassword" type="password" placeholder="仅保存在服务端内存">
+                </div>
+                <button class="btn" type="submit" id="saveSshBtn">保存并连接</button>
+                <button class="btn" type="button" id="clearSshBtn">清除 SSH</button>
+            </form>
+        </div>
+    </div>
+
+    <div class="main">
+        <div class="screen-container">
+            <div class="screen-viewport" id="screenViewport">
+                <div class="screen-scroll-area" id="screenScrollArea">
+                    <div class="screen-stage" id="screenStage">
+                        <div class="screen-surface" id="screenSurface">
+                            <canvas id="screenCanvas" width="1920" height="1080"></canvas>
+                            <div class="virtual-cursor" id="virtualCursor"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="overlay" id="overlay">
+                <span class="overlay-text">等待连接...</span>
+            </div>
+        </div>
+    </div>
+
+    <div class="controls">
+        <button class="btn" id="connectBtn">连接</button>
+        <button class="btn" id="disconnectBtn" disabled>断开</button>
+        <button class="btn" id="diagnoseBtn" type="button">检查显示问题</button>
+        <div class="zoom-controls">
+            <button class="btn btn-secondary" id="windowModeBtn" type="button">全窗口</button>
+            <button class="btn btn-secondary" id="fullscreenBtn" type="button">全屏</button>
+            <button class="btn" id="zoomOutBtn" type="button">缩小</button>
+            <div class="info"><span id="zoomLevel">缩放: 100%</span></div>
+            <button class="btn" id="zoomInBtn" type="button">放大</button>
+            <button class="btn btn-secondary" id="zoomResetBtn" type="button">适应窗口</button>
+            <button class="btn btn-secondary" id="zoomNativeBtn" type="button">100%</button>
+        </div>
+        <div class="stats">
+            <div class="info"><span id="fps">渲染 FPS: 0</span></div>
+            <div class="info"><span id="transportRate">传输速率: 0 KB/s</span></div>
+            <div class="info"><span id="frameSize">平均帧: 0 KB</span></div>
+            <div class="info"><span id="resolution">分辨率: -</span></div>
+            <div class="info"><span id="latency">延迟: -</span></div>
+            <div class="info"><span id="quality">质量: -</span></div>
+            <div class="info"><span id="diffRatio">差异: -</span></div>
+            <div class="info"><span id="skipRate">跳过帧: 0%</span></div>
+        </div>
+        <div class="diagnostics-panel" id="diagnosticsPanel"></div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('screenCanvas');
+        const ctx = canvas.getContext('2d');
+        const screenViewport = document.getElementById('screenViewport');
+        const screenScrollArea = document.getElementById('screenScrollArea');
+        const screenStage = document.getElementById('screenStage');
+        const screenSurface = document.getElementById('screenSurface');
+        const virtualCursor = document.getElementById('virtualCursor');
+        const statusDot = document.getElementById('statusDot');
+        const statusText = document.getElementById('statusText');
+        const overlay = document.getElementById('overlay');
+        const connectBtn = document.getElementById('connectBtn');
+        const disconnectBtn = document.getElementById('disconnectBtn');
+        const diagnoseBtn = document.getElementById('diagnoseBtn');
+        const fpsEl = document.getElementById('fps');
+        const transportRateEl = document.getElementById('transportRate');
+        const frameSizeEl = document.getElementById('frameSize');
+        const resolutionEl = document.getElementById('resolution');
+        const latencyEl = document.getElementById('latency');
+        const qualityEl = document.getElementById('quality');
+        const diffRatioEl = document.getElementById('diffRatio');
+        const skipRateEl = document.getElementById('skipRate');
+        const zoomLevelEl = document.getElementById('zoomLevel');
+        const zoomInBtn = document.getElementById('zoomInBtn');
+        const zoomOutBtn = document.getElementById('zoomOutBtn');
+        const zoomResetBtn = document.getElementById('zoomResetBtn');
+        const zoomNativeBtn = document.getElementById('zoomNativeBtn');
+        const windowModeBtn = document.getElementById('windowModeBtn');
+        const windowExitBtn = document.getElementById('windowExitBtn');
+        const fullscreenBtn = document.getElementById('fullscreenBtn');
+        const sshForm = document.getElementById('sshForm');
+        const sshPanel = document.querySelector('.panel');
+        const sshPanelBody = document.getElementById('sshPanelBody');
+        const sshCollapseBtn = document.getElementById('sshCollapseBtn');
+        const sshHostInput = document.getElementById('sshHost');
+        const sshPortInput = document.getElementById('sshPort');
+        const sshUsernameInput = document.getElementById('sshUsername');
+        const sshPasswordInput = document.getElementById('sshPassword');
+        const saveSshBtn = document.getElementById('saveSshBtn');
+        const clearSshBtn = document.getElementById('clearSshBtn');
+        const sshSummaryEl = document.getElementById('sshSummary');
+        const diagnosticsPanel = document.getElementById('diagnosticsPanel');
+
+        let ws = null;
+        let isConnected = false;
+        let remoteStatus = 'disconnected';
+        let frameCount = 0;
+        let receivedFrames = 0;
+        let receivedBytes = 0;
+        let skippedFrames = 0;
+        let lastStatsTime = performance.now();
+        let pendingFrames = [];
+        let currentFrameMeta = null;
+        let isDecoding = false;
+        let scaleX = 1;
+        let scaleY = 1;
+        let zoom = 1;
+        let fitScale = 1;
+        let totalScale = 1;
+        let renderLoopStarted = false;
+        let lastMouseMoveSentAt = 0;
+        let lastMouseMoveCoords = null;
+        let pendingMouseMove = null;
+        let mouseMoveFlushTimer = null;
+        let virtualCursorState = { x: 0, y: 0, visible: false, clicking: false };
+        let isWindowMode = false;
+        let isSshPanelCollapsed = false;
+        const MOUSE_MOVE_INTERVAL_MS = 16;
+
+        function syncSshPanel() {
+            sshPanel.classList.toggle('collapsed', isSshPanelCollapsed);
+            sshPanelBody.hidden = isSshPanelCollapsed;
+            sshCollapseBtn.textContent = isSshPanelCollapsed ? '展开' : '收起';
+            sshCollapseBtn.disabled = !isConnected;
+        }
+
+        function toggleSshPanel() {
+            if (!isConnected) {
+                return;
+            }
+            isSshPanelCollapsed = !isSshPanelCollapsed;
+            syncSshPanel();
+            requestAnimationFrame(() => {
+                applyZoom();
+            });
+        }
+
+        function updateScale() {
+            const rect = canvas.getBoundingClientRect();
+            scaleX = canvas.width / rect.width;
+            scaleY = canvas.height / rect.height;
+        }
+
+        function updateFitScale() {
+            const viewportStyle = window.getComputedStyle(screenScrollArea);
+            const paddingX = parseFloat(viewportStyle.paddingLeft) + parseFloat(viewportStyle.paddingRight);
+            const paddingY = parseFloat(viewportStyle.paddingTop) + parseFloat(viewportStyle.paddingBottom);
+            const availableWidth = Math.max(1, screenViewport.clientWidth - paddingX);
+            const availableHeight = Math.max(1, screenViewport.clientHeight - paddingY);
+            fitScale = Math.min(
+                1,
+                availableWidth / Math.max(1, canvas.width),
+                availableHeight / Math.max(1, canvas.height)
+            );
+        }
+
+        function applyZoom() {
+            updateFitScale();
+            totalScale = Math.max(0.1, zoom * fitScale);
+            const scaledWidth = Math.max(1, Math.round(canvas.width * totalScale));
+            const scaledHeight = Math.max(1, Math.round(canvas.height * totalScale));
+            screenStage.style.width = `${scaledWidth}px`;
+            screenStage.style.height = `${scaledHeight}px`;
+            screenSurface.style.width = `${canvas.width}px`;
+            screenSurface.style.height = `${canvas.height}px`;
+            screenSurface.style.transform = `scale(${totalScale})`;
+            zoomLevelEl.textContent = `缩放: ${Math.round(totalScale * 100)}%`;
+            updateScale();
+            renderVirtualCursor();
+        }
+
+        function setZoom(nextZoom) {
+            zoom = Math.max(0.5, Math.min(3, nextZoom));
+            applyZoom();
+        }
+
+        function resetZoomToFit() {
+            zoom = 1;
+            applyZoom();
+        }
+
+        function setNativeZoom() {
+            zoom = 1 / Math.max(fitScale, 0.01);
+            applyZoom();
+        }
+
+        function toggleWindowMode() {
+            isWindowMode = !isWindowMode;
+            document.body.classList.toggle('window-mode', isWindowMode);
+            windowModeBtn.classList.toggle('active', isWindowMode);
+            windowModeBtn.textContent = isWindowMode ? '退出全窗口' : '全窗口';
+            requestAnimationFrame(() => {
+                applyZoom();
+            });
+        }
+
+        async function toggleFullscreen() {
+            try {
+                if (document.fullscreenElement) {
+                    await document.exitFullscreen();
+                    return;
+                }
+                await document.documentElement.requestFullscreen();
+            } catch (error) {
+                console.error('Toggle fullscreen failed:', error);
+            }
+        }
+
+        function syncFullscreenButton() {
+            const active = Boolean(document.fullscreenElement);
+            fullscreenBtn.classList.toggle('active', active);
+            fullscreenBtn.textContent = active ? '退出全屏' : '全屏';
+            requestAnimationFrame(() => {
+                applyZoom();
+            });
+        }
+
+        function setVirtualCursor(displayX, displayY, options = {}) {
+            const displayWidth = currentFrameMeta?.width || canvas.width;
+            const displayHeight = currentFrameMeta?.height || canvas.height;
+            virtualCursorState.x = Math.max(0, Math.min(displayWidth, Math.round(displayX)));
+            virtualCursorState.y = Math.max(0, Math.min(displayHeight, Math.round(displayY)));
+            virtualCursorState.visible = options.visible !== false;
+            if (typeof options.clicking === 'boolean') {
+                virtualCursorState.clicking = options.clicking;
+            }
+            renderVirtualCursor();
+        }
+
+        function hideVirtualCursor() {
+            virtualCursorState.visible = false;
+            virtualCursorState.clicking = false;
+            renderVirtualCursor();
+        }
+
+        function renderVirtualCursor() {
+            virtualCursor.style.left = `${virtualCursorState.x}px`;
+            virtualCursor.style.top = `${virtualCursorState.y}px`;
+            virtualCursor.classList.toggle('visible', virtualCursorState.visible && isConnected);
+            virtualCursor.classList.toggle('clicking', virtualCursorState.clicking);
+        }
+
+        window.addEventListener('resize', applyZoom);
+        document.addEventListener('fullscreenchange', syncFullscreenButton);
+        applyZoom();
+
+        // WebSocket connection
+        function connect() {
+            if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+                return;
+            }
+
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const wsUrl = `${protocol}//${window.location.host}`;
+            ws = new WebSocket(wsUrl);
+            ws.binaryType = 'arraybuffer';
+
+            ws.onopen = () => {
+                startRenderLoop();
+            };
+
+            ws.onmessage = (event) => {
+                if (typeof event.data === 'string') {
+                    const message = JSON.parse(event.data);
+                    if (message.type === 'status') {
+                        handleStatus(message.status);
+                    }
+                    return;
+                }
+
+                if (event.data instanceof ArrayBuffer) {
+                    queueFrame(event.data);
+                } else if (event.data instanceof Blob) {
+                    event.data.arrayBuffer().then(queueFrame);
+                } else if (event.data && event.data.buffer) {
+                    queueFrame(event.data.buffer);
+                }
+            };
+
+            ws.onclose = () => {
+                handleStatus('disconnected');
+            };
+
+            ws.onerror = () => {
+                handleStatus('error');
+            };
+        }
+
+        function disconnect() {
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+        }
+
+        function handleStatus(status) {
+            remoteStatus = status;
+            isConnected = status === 'connected';
+
+            if (isConnected) {
+                statusDot.classList.add('connected');
+                statusText.textContent = '已连接';
+                overlay.classList.add('hidden');
+                connectBtn.disabled = true;
+                disconnectBtn.disabled = false;
+                sshCollapseBtn.disabled = false;
+            } else if (status === 'connecting') {
+                statusDot.classList.remove('connected');
+                statusText.textContent = '连接中';
+                overlay.classList.remove('hidden');
+                overlay.querySelector('.overlay-text').textContent = '正在建立远程连接...';
+                connectBtn.disabled = true;
+                disconnectBtn.disabled = false;
+                sshCollapseBtn.disabled = true;
+            } else {
+                statusDot.classList.remove('connected');
+                statusText.textContent = status === 'error' ? '连接错误' : '未连接';
+                overlay.classList.remove('hidden');
+                overlay.querySelector('.overlay-text').textContent = '等待连接...';
+                connectBtn.disabled = false;
+                disconnectBtn.disabled = true;
+                sshCollapseBtn.disabled = true;
+                isSshPanelCollapsed = false;
+                pendingFrames = [];
+                currentFrameMeta = null;
+                isDecoding = false;
+                pendingMouseMove = null;
+                lastMouseMoveCoords = null;
+                if (mouseMoveFlushTimer !== null) {
+                    window.clearTimeout(mouseMoveFlushTimer);
+                    mouseMoveFlushTimer = null;
+                }
+                hideVirtualCursor();
+                resetStats();
+            }
+            syncSshPanel();
+        }
+
+        function resetStats() {
+            frameCount = 0;
+            receivedFrames = 0;
+            receivedBytes = 0;
+            skippedFrames = 0;
+            lastStatsTime = performance.now();
+            fpsEl.textContent = '渲染 FPS: 0';
+            transportRateEl.textContent = '传输速率: 0 KB/s';
+            frameSizeEl.textContent = '平均帧: 0 KB';
+            latencyEl.textContent = '延迟: -';
+            qualityEl.textContent = '质量: -';
+            diffRatioEl.textContent = '差异: -';
+            skipRateEl.textContent = '跳过帧: 0%';
+        }
+
+        async function loadConnectionState() {
+            try {
+                const response = await fetch('/api/connection/state');
+                const state = await response.json();
+                applyConnectionState(state);
+            } catch (error) {
+                console.error('Load connection state failed:', error);
+            }
+        }
+
+        function applyConnectionState(state) {
+            if (!state || !state.ssh) {
+                return;
+            }
+
+            sshHostInput.value = state.ssh.host || '';
+            sshPortInput.value = state.ssh.port || 22;
+            sshUsernameInput.value = state.ssh.username || '';
+
+            if (state.mode === 'direct') {
+                sshSummaryEl.textContent = '当前使用直连模式，本机地址不会通过 SSH 隧道转发。';
+            } else if (state.ssh.configured) {
+                sshSummaryEl.textContent = `SSH 已配置: ${state.ssh.username}@${state.ssh.host}:${state.ssh.port}，密码仅保存在当前服务进程内存。`;
+            } else {
+                sshSummaryEl.textContent = 'SSH 未配置，密码不会写入配置文件或浏览器存储。';
+            }
+
+            handleStatus(state.remoteStatus || 'disconnected');
+        }
+
+        async function requestPermissionSettings(permission) {
+            const permissionLabel = permission === 'accessibility' ? '辅助功能' : '屏幕录制';
+            const confirmed = window.confirm(`需要打开 macOS“${permissionLabel}”设置页吗？`);
+            if (!confirmed) {
+                return;
+            }
+
+            try {
+                const response = await fetch('/api/connection/permissions/open-settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ permission })
+                });
+                const result = await response.json();
+                if (!result.ok) {
+                    window.alert(result.message || '无法自动打开系统设置，请手动前往“系统设置 > 隐私与安全性”。');
+                    return;
+                }
+                window.alert('已尝试打开 macOS 设置页。完成授权后，请彻底重启对应终端或 Node 进程。');
+            } catch (error) {
+                console.error('Open permission settings failed:', error);
+                window.alert('无法自动打开系统设置，请手动前往“系统设置 > 隐私与安全性”。');
+            }
+        }
+
+        async function requestAccessibilityPermission() {
+            try {
+                const response = await fetch('/api/connection/permissions/request-accessibility', {
+                    method: 'POST'
+                });
+                const result = await response.json();
+                if (!result.ok) {
+                    window.alert(result.message || '无法触发辅助功能授权请求。');
+                    return;
+                }
+
+                if (result.granted) {
+                    window.alert('辅助功能权限已授予。如果控制仍无效，请重启对应终端或 Node 进程。');
+                } else {
+                    window.alert('已尝试触发辅助功能授权请求。请在系统设置中允许当前终端或 Node 进程，然后重启对应进程。');
+                }
+            } catch (error) {
+                console.error('Request accessibility permission failed:', error);
+                window.alert('无法触发辅助功能授权请求，请手动前往系统设置。');
+            }
+        }
+
+        async function saveSshConfig() {
+            const payload = {
+                host: sshHostInput.value.trim(),
+                port: Number(sshPortInput.value) || 22,
+                username: sshUsernameInput.value.trim(),
+                password: sshPasswordInput.value
+            };
+
+            if (payload.host === 'localhost' || payload.host === '127.0.0.1') {
+                const confirmed = window.confirm('检测到本机地址，将跳过 SSH 并切换为直连模式。是否继续？');
+                if (!confirmed) {
+                    return;
+                }
+            }
+
+            saveSshBtn.disabled = true;
+            try {
+                const response = await fetch('/api/connection/ssh', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const result = await response.json();
+                if (!result.ok) {
+                    sshSummaryEl.textContent = result.message || 'SSH 配置失败';
+                    handleStatus('error');
+                    return;
+                }
+
+                sshPasswordInput.value = '';
+                applyConnectionState(result);
+                if (result.message) {
+                    sshSummaryEl.textContent = result.message;
+                }
+                connect();
+            } catch (error) {
+                console.error('Save SSH config failed:', error);
+                sshSummaryEl.textContent = 'SSH 配置失败，请检查网络或凭证';
+                handleStatus('error');
+            } finally {
+                saveSshBtn.disabled = false;
+            }
+        }
+
+        async function clearSshConfig() {
+            const confirmed = window.confirm('确认清除当前 SSH 配置并切换回直连模式吗？');
+            if (!confirmed) {
+                return;
+            }
+
+            clearSshBtn.disabled = true;
+            try {
+                const response = await fetch('/api/connection/ssh', {
+                    method: 'DELETE'
+                });
+                const result = await response.json();
+                sshPasswordInput.value = '';
+                applyConnectionState(result);
+            } catch (error) {
+                console.error('Clear SSH config failed:', error);
+            } finally {
+                clearSshBtn.disabled = false;
+            }
+        }
+
+        function renderDiagnostics(result) {
+            const issues = Array.isArray(result?.possibleIssues) ? result.possibleIssues : [];
+            const lastFrameText = result?.remote?.lastFrameAt
+                ? new Date(result.remote.lastFrameAt).toLocaleString()
+                : '未收到';
+            const modeLabel = result?.mode === 'ssh' ? 'SSH' : '直连';
+            const statusLabel = result?.remoteStatus || 'unknown';
+            const actions = [];
+
+            if (result?.permissionHints?.screenRecording) {
+                actions.push('<button class="btn" type="button" data-permission="screen-recording">打开屏幕录制设置</button>');
+            }
+            if (result?.permissionHints?.accessibility) {
+                actions.push('<button class="btn" type="button" data-action="request-accessibility">请求辅助功能授权</button>');
+                actions.push('<button class="btn" type="button" data-permission="accessibility">打开辅助功能设置</button>');
+            }
+
+            diagnosticsPanel.innerHTML = `
+                <div>模式: ${modeLabel}，连接状态: ${statusLabel}，已收帧数: ${result?.remote?.receivedFrameCount ?? 0}，最近一帧: ${lastFrameText}</div>
+                <ul>${issues.map((issue) => `<li>${issue}</li>`).join('')}</ul>
+                ${actions.length ? `<div style="margin-top: 0.75rem; display: flex; gap: 0.5rem; flex-wrap: wrap;">${actions.join('')}</div>` : ''}
+            `;
+            diagnosticsPanel.classList.add('visible');
+
+            diagnosticsPanel.querySelectorAll('[data-permission]').forEach((button) => {
+                button.addEventListener('click', () => {
+                    requestPermissionSettings(button.getAttribute('data-permission'));
+                });
+            });
+
+            diagnosticsPanel.querySelectorAll('[data-action="request-accessibility"]').forEach((button) => {
+                button.addEventListener('click', () => {
+                    requestAccessibilityPermission();
+                });
+            });
+        }
+
+        async function runDiagnostics() {
+            diagnoseBtn.disabled = true;
+            diagnosticsPanel.classList.add('visible');
+            diagnosticsPanel.textContent = '正在检查当前显示链路...';
+
+            try {
+                const response = await fetch('/api/connection/diagnostics');
+                const result = await response.json();
+                renderDiagnostics(result);
+            } catch (error) {
+                console.error('Diagnostics failed:', error);
+                diagnosticsPanel.textContent = '检查失败，请稍后重试。';
+            } finally {
+                diagnoseBtn.disabled = false;
+            }
+        }
+
+        function decodeFramePacket(arrayBuffer) {
+            const buffer = new Uint8Array(arrayBuffer);
+            const view = new DataView(arrayBuffer);
+            const headerLength = view.getUint32(0);
+            const headerStart = 4;
+            const headerEnd = headerStart + headerLength;
+            const metadata = JSON.parse(new TextDecoder().decode(buffer.slice(headerStart, headerEnd)));
+            const payload = buffer.slice(headerEnd);
+            return { metadata, payload };
+        }
+
+        function queueFrame(arrayBuffer) {
+            const { metadata, payload } = decodeFramePacket(arrayBuffer);
+            pendingFrames.push({ metadata, payload });
+            if (pendingFrames.length > 8) {
+                let latestFullFrameIndex = -1;
+                for (let i = pendingFrames.length - 1; i >= 0; i -= 1) {
+                    if (!pendingFrames[i].metadata.isPartial) {
+                        latestFullFrameIndex = i;
+                        break;
+                    }
+                }
+                if (latestFullFrameIndex > 0) {
+                    pendingFrames = pendingFrames.slice(latestFullFrameIndex);
+                } else {
+                    pendingFrames = pendingFrames.slice(-8);
+                }
+            }
+            receivedFrames += 1;
+            receivedBytes += metadata.bytes || payload.byteLength;
+            skippedFrames += metadata.skippedFrames || 0;
+            updateStats(metadata);
+            if (!isDecoding) {
+                renderLatestFrame();
+            }
+        }
+
+        function startRenderLoop() {
+            if (renderLoopStarted) {
+                return;
+            }
+            renderLoopStarted = true;
+            requestAnimationFrame(function tick() {
+                if (!isDecoding && pendingFrames.length > 0) {
+                    renderLatestFrame();
+                }
+                requestAnimationFrame(tick);
+            });
+        }
+
+        async function renderLatestFrame() {
+            if (pendingFrames.length === 0) {
+                return;
+            }
+
+            const { payload, metadata } = pendingFrames.shift();
+            isDecoding = true;
+
+            try {
+                const blob = new Blob([payload], { type: metadata.format || 'image/webp' });
+                const bitmap = await createImageBitmap(blob);
+
+                if (canvas.width !== metadata.width || canvas.height !== metadata.height) {
+                    canvas.width = metadata.width;
+                    canvas.height = metadata.height;
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    resolutionEl.textContent = `分辨率: ${metadata.width}x${metadata.height}`;
+                    applyZoom();
+                }
+
+                if (!metadata.isPartial) {
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+                }
+
+                ctx.drawImage(
+                    bitmap,
+                    metadata.offsetX || 0,
+                    metadata.offsetY || 0,
+                    metadata.frameWidth || metadata.width,
+                    metadata.frameHeight || metadata.height
+                );
+                bitmap.close();
+                currentFrameMeta = metadata;
+                renderVirtualCursor();
+
+                frameCount += 1;
+                const latency = Date.now() - metadata.timestamp;
+                latencyEl.textContent = `延迟: ${latency}ms`;
+                qualityEl.textContent = `质量: Q${metadata.quality}`;
+                diffRatioEl.textContent = `差异: ${(metadata.diffRatio * 100).toFixed(1)}%`;
+            } catch (error) {
+                console.error('Frame render failed:', error);
+            } finally {
+                isDecoding = false;
+            }
+        }
+
+        function updateStats(metadata) {
+            const now = performance.now();
+            const elapsed = now - lastStatsTime;
+            if (elapsed < 1000) {
+                return;
+            }
+
+            const seconds = elapsed / 1000;
+            const fps = Math.round(frameCount / seconds);
+            const kbps = (receivedBytes / 1024 / seconds).toFixed(1);
+            const avgFrameKb = receivedFrames ? (receivedBytes / receivedFrames / 1024).toFixed(1) : '0';
+            const skipRate = (skippedFrames + receivedFrames) > 0
+                ? ((skippedFrames / (skippedFrames + receivedFrames)) * 100).toFixed(1)
+                : '0';
+
+            fpsEl.textContent = `渲染 FPS: ${fps}`;
+            transportRateEl.textContent = `传输速率: ${kbps} KB/s`;
+            frameSizeEl.textContent = `平均帧: ${avgFrameKb} KB`;
+            skipRateEl.textContent = `跳过帧: ${skipRate}%`;
+
+            frameCount = 0;
+            receivedFrames = 0;
+            receivedBytes = 0;
+            skippedFrames = 0;
+            lastStatsTime = now;
+        }
+
+        function getPointerData(e) {
+            const rect = canvas.getBoundingClientRect();
+            const displayWidth = Math.max(1, currentFrameMeta?.width || canvas.width);
+            const displayHeight = Math.max(1, currentFrameMeta?.height || canvas.height);
+            const displayX = Math.max(0, Math.min(displayWidth - 1, Math.round((e.clientX - rect.left) * scaleX)));
+            const displayY = Math.max(0, Math.min(displayHeight - 1, Math.round((e.clientY - rect.top) * scaleY)));
+            const sourceWidth = currentFrameMeta?.sourceWidth || canvas.width;
+            const sourceHeight = currentFrameMeta?.sourceHeight || canvas.height;
+            return {
+                displayX,
+                displayY,
+                normalizedX: displayWidth <= 1 ? 0 : displayX / (displayWidth - 1),
+                normalizedY: displayHeight <= 1 ? 0 : displayY / (displayHeight - 1),
+                sourceWidth,
+                sourceHeight,
+                displayWidth,
+                displayHeight
+            };
+        }
+
+        function withPointerContext(pointer) {
+            return {
+                normalizedX: pointer.normalizedX,
+                normalizedY: pointer.normalizedY,
+                sourceWidth: pointer.sourceWidth,
+                sourceHeight: pointer.sourceHeight
+            };
+        }
+
+        function scheduleMouseMoveFlush() {
+            if (mouseMoveFlushTimer !== null) {
+                return;
+            }
+
+            const waitMs = Math.max(0, MOUSE_MOVE_INTERVAL_MS - (performance.now() - lastMouseMoveSentAt));
+            mouseMoveFlushTimer = window.setTimeout(() => {
+                mouseMoveFlushTimer = null;
+                flushMouseMove();
+            }, waitMs);
+        }
+
+        function flushMouseMove(force = false) {
+            if (!pendingMouseMove || !isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
+                return;
+            }
+
+            const now = performance.now();
+            if (!force && now - lastMouseMoveSentAt < MOUSE_MOVE_INTERVAL_MS) {
+                scheduleMouseMoveFlush();
+                return;
+            }
+
+            const pointer = pendingMouseMove;
+            pendingMouseMove = null;
+            lastMouseMoveSentAt = now;
+            lastMouseMoveCoords = {
+                normalizedX: pointer.normalizedX,
+                normalizedY: pointer.normalizedY
+            };
+            ws.send(JSON.stringify({ type: 'mouse_move', data: withPointerContext(pointer) }));
+        }
+
+        canvas.addEventListener('mousemove', (e) => {
+            if (!isConnected || !ws) return;
+            const pointer = getPointerData(e);
+            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
+            const now = performance.now();
+            if (
+                lastMouseMoveCoords &&
+                Math.abs(lastMouseMoveCoords.normalizedX - pointer.normalizedX) < 0.001 &&
+                Math.abs(lastMouseMoveCoords.normalizedY - pointer.normalizedY) < 0.001
+            ) {
+                return;
+            }
+            pendingMouseMove = pointer;
+            if (now - lastMouseMoveSentAt >= MOUSE_MOVE_INTERVAL_MS) {
+                flushMouseMove();
+                return;
+            }
+            scheduleMouseMoveFlush();
+        });
+
+        canvas.addEventListener('mousedown', (e) => {
+            if (!isConnected || !ws) return;
+            e.preventDefault();
+            const button = ['left', 'middle', 'right'][e.button] || 'left';
+            const pointer = getPointerData(e);
+            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: true });
+            pendingMouseMove = pointer;
+            flushMouseMove(true);
+            ws.send(JSON.stringify({ type: 'mouse_down', data: { button, ...withPointerContext(pointer) } }));
+        });
+
+        canvas.addEventListener('mouseup', (e) => {
+            if (!isConnected || !ws) return;
+            e.preventDefault();
+            const button = ['left', 'middle', 'right'][e.button] || 'left';
+            const pointer = getPointerData(e);
+            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
+            pendingMouseMove = pointer;
+            flushMouseMove(true);
+            ws.send(JSON.stringify({ type: 'mouse_up', data: { button, ...withPointerContext(pointer) } }));
+        });
+
+        canvas.addEventListener('dblclick', (e) => {
+            e.preventDefault();
+        });
+
+        canvas.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+        });
+
+        canvas.addEventListener('mouseleave', () => {
+            if (!virtualCursorState.clicking) {
+                hideVirtualCursor();
+            }
+        });
+
+        // Keyboard events
+        document.addEventListener('keydown', (e) => {
+            if (!isConnected || !ws) return;
+            e.preventDefault();
+            ws.send(JSON.stringify({ type: 'key_down', data: { key: e.key } }));
+        });
+
+        document.addEventListener('keyup', (e) => {
+            if (!isConnected || !ws) return;
+            e.preventDefault();
+            ws.send(JSON.stringify({ type: 'key_up', data: { key: e.key } }));
+        });
+
+        // Button events
+        connectBtn.addEventListener('click', connect);
+        disconnectBtn.addEventListener('click', disconnect);
+        diagnoseBtn.addEventListener('click', runDiagnostics);
+        zoomInBtn.addEventListener('click', () => setZoom(zoom + 0.1));
+        zoomOutBtn.addEventListener('click', () => setZoom(zoom - 0.1));
+        zoomResetBtn.addEventListener('click', resetZoomToFit);
+        zoomNativeBtn.addEventListener('click', setNativeZoom);
+        windowModeBtn.addEventListener('click', toggleWindowMode);
+        windowExitBtn.addEventListener('click', toggleWindowMode);
+        fullscreenBtn.addEventListener('click', toggleFullscreen);
+        sshForm.addEventListener('submit', (event) => {
+            event.preventDefault();
+            saveSshConfig();
+        });
+        clearSshBtn.addEventListener('click', clearSshConfig);
+        sshCollapseBtn.addEventListener('click', toggleSshPanel);
+
+        // Prevent default behavior for all keys when canvas is focused
+        document.body.addEventListener('keydown', (e) => {
+            if (isConnected) {
+                const keysToPrevent = ['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '];
+                if (keysToPrevent.includes(e.key)) {
+                    e.preventDefault();
+                }
+            }
+        });
+
+        screenViewport.addEventListener('wheel', (event) => {
+            if (!event.ctrlKey && !event.metaKey) {
+                return;
+            }
+            event.preventDefault();
+            setZoom(zoom + (event.deltaY < 0 ? 0.1 : -0.1));
+        }, { passive: false });
+
+        connect();
+        loadConnectionState();
+        syncSshPanel();
+    </script>
+</body>
+</html>
