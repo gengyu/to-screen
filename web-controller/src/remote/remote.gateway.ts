@@ -11,7 +11,7 @@ import { encodeFramePacket } from './frame-packet';
 import { v4 as uuidv4 } from 'uuid';
 
 interface ControlMessage {
-  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up' | 'webrtc_signal';
+  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up' | 'webrtc_signal' | 'refresh';
   data: any;
 }
 
@@ -46,14 +46,14 @@ export class RemoteGateway implements OnGatewayConnection, OnGatewayDisconnect {
       client.send(JSON.stringify({ type: 'status', status: currentStatus }));
     }
 
+    this.remoteService.sendControl({ type: 'refresh', data: {} });
+
     // Subscribe to frame updates and forward to browser client
-    const unsubscribeFrame = this.remoteService.getTransportState().configured === 'frames'
-      ? this.remoteService.onFrame((frame, metadata) => {
-          if (client.readyState === 1) {
-            client.send(encodeFramePacket(metadata, frame), { binary: true });
-          }
-        })
-      : () => undefined;
+    const unsubscribeFrame = this.remoteService.onFrame((frame, metadata) => {
+      if (client.readyState === 1) {
+        client.send(encodeFramePacket(metadata, frame), { binary: true });
+      }
+    });
 
     // Subscribe to status updates
     const unsubscribeStatus = this.remoteService.onStatus((status) => {

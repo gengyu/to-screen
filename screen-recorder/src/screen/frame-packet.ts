@@ -1,3 +1,15 @@
+export interface FramePatchMetadata {
+  kind?: 'image' | 'copy';
+  frameWidth: number;
+  frameHeight: number;
+  offsetX: number;
+  offsetY: number;
+  byteOffset: number;
+  byteLength: number;
+  sourceX?: number;
+  sourceY?: number;
+}
+
 export interface FramePacketMetadata {
   format: 'image/webp';
   width: number;
@@ -9,6 +21,7 @@ export interface FramePacketMetadata {
   offsetX: number;
   offsetY: number;
   isPartial: boolean;
+  patches?: FramePatchMetadata[];
   timestamp: number;
   bytes: number;
   quality: number;

@@ -1,6 +1,8 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { performance } from 'perf_hooks';
 import { MediaStream, RTCIceCandidate, RTCPeerConnection, RTCRtpSender, RTCSessionDescription, nonstandard } from '@roamhq/wrtc';
+import { PerfLogService } from '../perf-log.service';
 import { RawFrameData, ScreenService } from './screen.service';
 
 interface WebRtcOfferSignal {
@@ -31,6 +33,7 @@ interface OutboundSignal {
 
 interface PeerSession {
   peerConnection: RTCPeerConnection;
+  disconnectTimer: NodeJS.Timeout | null;
 }
 
 interface ParsedIceServer {
@@ -49,15 +52,42 @@ export class WebRtcService implements OnModuleDestroy {
   private readonly iceServers: ParsedIceServer[];
   private readonly maxBitrate: number;
   private readonly maxFramerate: number;
+  private readonly minFrameIntervalMs: number;
   private rawFrameUnsubscribe: (() => void) | null = null;
+  private pendingFrame: RawFrameData | null = null;
+  private frameFlushTimer: NodeJS.Timeout | null = null;
+  private isProcessingFrame = false;
+  private lastFrameDeliveredAt = 0;
+  private reusableI420Frame:
+    | {
+        width: number;
+        height: number;
+        data: Uint8Array;
+      }
+    | null = null;
+  private metricsWindowStartedAt = Date.now();
+  private webrtcMetrics = {
+    deliveredFrames: 0,
+    overwrittenFrames: 0,
+    conversionMsTotal: 0,
+    sourceAgeMsTotal: 0,
+    maxSourceAgeMs: 0,
+  };
 
   constructor(
     private readonly screenService: ScreenService,
     private readonly configService: ConfigService,
+    private readonly perfLogService: PerfLogService,
   ) {
     this.iceServers = this.parseIceServers(this.configService.get<string>('WEBRTC_ICE_SERVERS'));
-    this.maxBitrate = Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '6000000')) || 6000000;
-    this.maxFramerate = Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '15')) || 15;
+    this.maxBitrate = Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '3000000')) || 3000000;
+    this.maxFramerate = Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '10')) || 10;
+    this.minFrameIntervalMs = Math.max(1, Math.round(1000 / Math.max(1, this.maxFramerate)));
+    try {
+      (this.videoTrack as unknown as { contentHint?: string }).contentHint = 'text';
+    } catch {
+      // Ignore when contentHint is unavailable in the wrtc binding.
+    }
   }
 
   onSignal(callback: (payload: OutboundSignal) => void): () => void {
@@ -106,11 +136,16 @@ export class WebRtcService implements OnModuleDestroy {
     }
 
     this.sessions.delete(sessionId);
+    this.clearDisconnectTimer(session);
     try {
       session.peerConnection.close();
     } catch (error) {
       this.logger.warn(`Failed to close WebRTC session ${sessionId}`, error as Error);
     }
+    this.perfLogService.log('webrtc_session_closed', {
+      sessionId,
+      remainingPeers: this.sessions.size,
+    });
 
     if (this.sessions.size === 0) {
       this.stopRawFrameSubscription();
@@ -124,6 +159,7 @@ export class WebRtcService implements OnModuleDestroy {
   }
 
   onModuleDestroy(): void {
+    this.clearFrameFlushTimer();
     this.stopRawFrameSubscription();
     this.closeAllSessions();
     this.videoTrack.stop();
@@ -135,6 +171,12 @@ export class WebRtcService implements OnModuleDestroy {
 
     const peerConnection = new RTCPeerConnection({
       iceServers: this.iceServers,
+    });
+    this.perfLogService.log('webrtc_offer_received', {
+      sessionId,
+      activePeers: this.sessions.size,
+      maxBitrate: this.maxBitrate,
+      maxFramerate: this.maxFramerate,
     });
 
     const mediaStream = new MediaStream();
@@ -158,13 +200,38 @@ export class WebRtcService implements OnModuleDestroy {
 
     peerConnection.onconnectionstatechange = () => {
       const state = peerConnection.connectionState;
-      if (state === 'failed' || state === 'disconnected' || state === 'closed') {
+      if (state === 'connected') {
+        this.clearDisconnectTimer(this.sessions.get(sessionId));
+        this.perfLogService.log('webrtc_session_state', { sessionId, state });
+        return;
+      }
+
+      if (state === 'disconnected') {
+        const session = this.sessions.get(sessionId);
+        if (!session || session.disconnectTimer) {
+          return;
+        }
+
+        session.disconnectTimer = setTimeout(() => {
+          const activeSession = this.sessions.get(sessionId);
+          if (!activeSession || activeSession.peerConnection.connectionState !== 'disconnected') {
+            return;
+          }
+          this.logger.log(`WebRTC session ${sessionId} remained disconnected, closing`);
+          this.perfLogService.log('webrtc_session_state', { sessionId, state: 'disconnected_timeout' });
+          this.closeSession(sessionId);
+        }, 5000);
+        return;
+      }
+
+      if (state === 'failed' || state === 'closed') {
         this.logger.log(`WebRTC session ${sessionId} moved to ${state}`);
+        this.perfLogService.log('webrtc_session_state', { sessionId, state });
         this.closeSession(sessionId);
       }
     };
 
-    this.sessions.set(sessionId, { peerConnection });
+    this.sessions.set(sessionId, { peerConnection, disconnectTimer: null });
 
     await peerConnection.setRemoteDescription(new RTCSessionDescription({
       type: 'offer',
@@ -208,19 +275,11 @@ export class WebRtcService implements OnModuleDestroy {
       return;
     }
 
-    const rgbaFrame = {
-      width: frame.width,
-      height: frame.height,
-      data: new Uint8Array(frame.data),
-    };
-    const i420Frame = {
-      width: frame.width,
-      height: frame.height,
-      data: new Uint8Array((frame.width * frame.height * 3) / 2),
-    };
-
-    nonstandard.rgbaToI420(rgbaFrame, i420Frame);
-    this.videoSource.onFrame(i420Frame);
+    if (this.pendingFrame) {
+      this.webrtcMetrics.overwrittenFrames += 1;
+    }
+    this.pendingFrame = frame;
+    this.scheduleFrameFlush();
   }
 
   private emitSignal(payload: OutboundSignal): void {
@@ -242,6 +301,149 @@ export class WebRtcService implements OnModuleDestroy {
 
     this.rawFrameUnsubscribe();
     this.rawFrameUnsubscribe = null;
+    this.pendingFrame = null;
+    this.clearFrameFlushTimer();
+  }
+
+  private scheduleFrameFlush(): void {
+    if (this.isProcessingFrame || this.frameFlushTimer) {
+      return;
+    }
+
+    const elapsed = Date.now() - this.lastFrameDeliveredAt;
+    const waitMs = Math.max(0, this.minFrameIntervalMs - elapsed);
+    this.frameFlushTimer = setTimeout(() => {
+      this.frameFlushTimer = null;
+      void this.flushPendingFrame();
+    }, waitMs);
+  }
+
+  private async flushPendingFrame(): Promise<void> {
+    if (this.isProcessingFrame || !this.pendingFrame || this.sessions.size === 0) {
+      return;
+    }
+
+    this.isProcessingFrame = true;
+    const frame = this.pendingFrame;
+    this.pendingFrame = null;
+
+    try {
+      const conversionStartedAt = performance.now();
+      const evenFrame = this.ensureEvenFrame(frame);
+      const rgbaFrame = {
+        width: evenFrame.width,
+        height: evenFrame.height,
+        data: new Uint8Array(evenFrame.data),
+      };
+      const i420Frame = this.getReusableI420Frame(evenFrame.width, evenFrame.height);
+      nonstandard.rgbaToI420(rgbaFrame, i420Frame);
+      this.videoSource.onFrame(i420Frame);
+      const conversionDoneAt = performance.now();
+      this.lastFrameDeliveredAt = Date.now();
+      const sourceAgeMs = this.lastFrameDeliveredAt - frame.timestamp;
+      this.webrtcMetrics.deliveredFrames += 1;
+      this.webrtcMetrics.conversionMsTotal += conversionDoneAt - conversionStartedAt;
+      this.webrtcMetrics.sourceAgeMsTotal += sourceAgeMs;
+      this.webrtcMetrics.maxSourceAgeMs = Math.max(this.webrtcMetrics.maxSourceAgeMs, sourceAgeMs);
+      this.flushMetricsIfNeeded();
+    } catch (error) {
+      this.logger.error('Failed to push WebRTC frame', error as Error);
+      this.perfLogService.log('webrtc_frame_error', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      this.isProcessingFrame = false;
+      if (this.pendingFrame) {
+        this.scheduleFrameFlush();
+      }
+    }
+  }
+
+  private ensureEvenFrame(frame: RawFrameData): RawFrameData {
+    const targetWidth = frame.width % 2 === 0 ? frame.width : frame.width - 1;
+    const targetHeight = frame.height % 2 === 0 ? frame.height : frame.height - 1;
+
+    if (targetWidth === frame.width && targetHeight === frame.height) {
+      return frame;
+    }
+
+    const bytesPerPixel = frame.channels;
+    const cropped = Buffer.allocUnsafe(targetWidth * targetHeight * bytesPerPixel);
+
+    for (let y = 0; y < targetHeight; y += 1) {
+      const sourceStart = y * frame.width * bytesPerPixel;
+      const sourceEnd = sourceStart + targetWidth * bytesPerPixel;
+      const targetStart = y * targetWidth * bytesPerPixel;
+      frame.data.copy(cropped, targetStart, sourceStart, sourceEnd);
+    }
+
+    return {
+      ...frame,
+      data: cropped,
+      width: targetWidth,
+      height: targetHeight,
+    };
+  }
+
+  private getReusableI420Frame(width: number, height: number): { width: number; height: number; data: Uint8Array } {
+    if (
+      this.reusableI420Frame &&
+      this.reusableI420Frame.width === width &&
+      this.reusableI420Frame.height === height
+    ) {
+      return this.reusableI420Frame;
+    }
+
+    this.reusableI420Frame = {
+      width,
+      height,
+      data: new Uint8Array((width * height * 3) / 2),
+    };
+    return this.reusableI420Frame;
+  }
+
+  private clearFrameFlushTimer(): void {
+    if (!this.frameFlushTimer) {
+      return;
+    }
+
+    clearTimeout(this.frameFlushTimer);
+    this.frameFlushTimer = null;
+  }
+
+  private clearDisconnectTimer(session?: PeerSession): void {
+    if (!session?.disconnectTimer) {
+      return;
+    }
+
+    clearTimeout(session.disconnectTimer);
+    session.disconnectTimer = null;
+  }
+
+  private flushMetricsIfNeeded(): void {
+    const now = Date.now();
+    if (now - this.metricsWindowStartedAt < 2000) {
+      return;
+    }
+
+    const deliveredFrames = Math.max(1, this.webrtcMetrics.deliveredFrames);
+    this.perfLogService.log('webrtc_delivery_summary', {
+      peers: this.sessions.size,
+      deliveredFrames: this.webrtcMetrics.deliveredFrames,
+      overwrittenFrames: this.webrtcMetrics.overwrittenFrames,
+      avgConversionMs: Number((this.webrtcMetrics.conversionMsTotal / deliveredFrames).toFixed(2)),
+      avgSourceAgeMs: Number((this.webrtcMetrics.sourceAgeMsTotal / deliveredFrames).toFixed(2)),
+      maxSourceAgeMs: Number(this.webrtcMetrics.maxSourceAgeMs.toFixed(2)),
+    });
+
+    this.metricsWindowStartedAt = now;
+    this.webrtcMetrics = {
+      deliveredFrames: 0,
+      overwrittenFrames: 0,
+      conversionMsTotal: 0,
+      sourceAgeMsTotal: 0,
+      maxSourceAgeMs: 0,
+    };
   }
 
   private async applySenderParameters(sender: RTCRtpSender): Promise<void> {

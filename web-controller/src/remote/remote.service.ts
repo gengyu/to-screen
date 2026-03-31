@@ -6,7 +6,7 @@ import { decodeFramePacket, FramePacketMetadata } from './frame-packet';
 import { parseStreamTransport, StreamTransportState } from './stream-transport';
 
 interface ControlMessage {
-  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up' | 'webrtc_signal';
+  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up' | 'webrtc_signal' | 'refresh';
   data: any;
 }
 
@@ -37,14 +37,14 @@ export class RemoteService implements OnModuleInit {
   private statusCallbacks: ((status: string) => void)[] = [];
   private signalCallbacks: ((payload: WebRtcSignalEnvelope) => void)[] = [];
   private directUrl: string;
-  private configuredTransport = parseStreamTransport(process.env.STREAM_TRANSPORT);
+  private configuredTransport = parseStreamTransport(process.env.STREAM_TRANSPORT || 'webrtc');
   private remoteTransport: StreamTransportState = {
     configured: this.configuredTransport,
     active: this.configuredTransport,
     webrtcReady: this.configuredTransport === 'webrtc',
     iceServers: this.parseIceServers(process.env.WEBRTC_ICE_SERVERS),
-    maxBitrate: Number(process.env.WEBRTC_MAX_BITRATE || '6000000') || 6000000,
-    maxFramerate: Number(process.env.WEBRTC_MAX_FRAMERATE || '15') || 15,
+    maxBitrate: Number(process.env.WEBRTC_MAX_BITRATE || '3000000') || 3000000,
+    maxFramerate: Number(process.env.WEBRTC_MAX_FRAMERATE || '10') || 10,
   };
   private receivedFrameCount = 0;
   private lastFrameAt: number | null = null;
@@ -56,14 +56,14 @@ export class RemoteService implements OnModuleInit {
     private sshTunnelService: SshTunnelService,
   ) {
     this.directUrl = this.configService.get<string>('REMOTE_WS_URL', 'ws://localhost:8080');
-    this.configuredTransport = parseStreamTransport(this.configService.get<string>('STREAM_TRANSPORT'));
+    this.configuredTransport = parseStreamTransport(this.configService.get<string>('STREAM_TRANSPORT', 'webrtc'));
     this.remoteTransport = {
       configured: this.configuredTransport,
       active: this.configuredTransport,
       webrtcReady: this.configuredTransport === 'webrtc',
       iceServers: this.parseIceServers(this.configService.get<string>('WEBRTC_ICE_SERVERS')),
-      maxBitrate: Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '6000000')) || 6000000,
-      maxFramerate: Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '15')) || 15,
+      maxBitrate: Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '3000000')) || 3000000,
+      maxFramerate: Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '10')) || 10,
     };
   }
 

@@ -1,5 +1,6 @@
 import { Body, Controller, Delete, Get, Post } from '@nestjs/common';
 import { execFile } from 'child_process';
+import { PerfLogService } from './perf-log.service';
 import { RemoteService } from './remote/remote.service';
 import { SshSessionConfig, SshTunnelService } from './ssh-tunnel/ssh-tunnel.service';
 
@@ -19,6 +20,7 @@ export class ConnectionController {
   constructor(
     private readonly sshTunnelService: SshTunnelService,
     private readonly remoteService: RemoteService,
+    private readonly perfLogService: PerfLogService,
   ) {}
 
   @Get('state')
@@ -115,6 +117,12 @@ export class ConnectionController {
     }
   }
 
+  @Post('client-metrics')
+  logClientMetrics(@Body() body: Record<string, unknown>) {
+    this.perfLogService.log('client_metric', body || {});
+    return { ok: true };
+  }
+
   @Post('ssh')
   async configureSsh(@Body() body: ConnectRequestBody) {
     const host = body.host?.trim();
@@ -140,6 +148,7 @@ export class ConnectionController {
       return {
         ok: true,
         mode: 'direct',
+        transport: this.remoteService.getTransportState(),
         ssh: this.sshTunnelService.getState(),
         remoteStatus,
         remote: this.remoteService.getDebugState(),
@@ -169,6 +178,7 @@ export class ConnectionController {
       return {
         ok: true,
         mode: 'ssh',
+        transport: this.remoteService.getTransportState(),
         ssh: this.sshTunnelService.getState(),
         remoteStatus,
         remote: this.remoteService.getDebugState(),
@@ -189,6 +199,7 @@ export class ConnectionController {
     return {
       ok: true,
       mode: 'direct',
+      transport: this.remoteService.getTransportState(),
       ssh: this.sshTunnelService.getState(),
       remoteStatus: this.remoteService.getCurrentStatus(),
       remote: this.remoteService.getDebugState(),
