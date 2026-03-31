@@ -37,14 +37,15 @@ export class RemoteService implements OnModuleInit {
   private statusCallbacks: ((status: string) => void)[] = [];
   private signalCallbacks: ((payload: WebRtcSignalEnvelope) => void)[] = [];
   private directUrl: string;
+  private directUrlOverride: string | null = null;
   private configuredTransport = parseStreamTransport(process.env.STREAM_TRANSPORT || 'webrtc');
   private remoteTransport: StreamTransportState = {
     configured: this.configuredTransport,
     active: this.configuredTransport,
     webrtcReady: this.configuredTransport === 'webrtc',
     iceServers: this.parseIceServers(process.env.WEBRTC_ICE_SERVERS),
-    maxBitrate: Number(process.env.WEBRTC_MAX_BITRATE || '3000000') || 3000000,
-    maxFramerate: Number(process.env.WEBRTC_MAX_FRAMERATE || '10') || 10,
+    maxBitrate: Number(process.env.WEBRTC_MAX_BITRATE || '4000000') || 4000000,
+    maxFramerate: Number(process.env.WEBRTC_MAX_FRAMERATE || '15') || 15,
   };
   private receivedFrameCount = 0;
   private lastFrameAt: number | null = null;
@@ -62,8 +63,8 @@ export class RemoteService implements OnModuleInit {
       active: this.configuredTransport,
       webrtcReady: this.configuredTransport === 'webrtc',
       iceServers: this.parseIceServers(this.configService.get<string>('WEBRTC_ICE_SERVERS')),
-      maxBitrate: Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '3000000')) || 3000000,
-      maxFramerate: Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '10')) || 10,
+      maxBitrate: Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '4000000')) || 4000000,
+      maxFramerate: Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '15')) || 15,
     };
   }
 
@@ -165,6 +166,23 @@ export class RemoteService implements OnModuleInit {
     this.disconnectInternal(false);
     this.shouldReconnect = true;
     this.connect();
+  }
+
+  setDirectHost(host: string): void {
+    const normalizedHost = host.trim();
+    if (!normalizedHost) {
+      this.directUrlOverride = null;
+      return;
+    }
+
+    try {
+      const nextUrl = new URL(this.directUrl);
+      nextUrl.hostname = normalizedHost;
+      this.directUrlOverride = nextUrl.toString();
+    } catch (error) {
+      this.logger.warn(`Failed to derive direct WebSocket URL from "${this.directUrl}", falling back to default port mapping.`);
+      this.directUrlOverride = `ws://${normalizedHost}:8080`;
+    }
   }
 
   private scheduleReconnect(): void {
@@ -331,7 +349,7 @@ export class RemoteService implements OnModuleInit {
     if (this.sshTunnelService.hasSession()) {
       return `ws://localhost:${this.sshTunnelService.getLocalPort()}`;
     }
-    return this.directUrl;
+    return this.directUrlOverride || this.directUrl;
   }
 
   private parseIceServers(rawValue?: string): StreamTransportState['iceServers'] {

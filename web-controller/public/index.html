@@ -1302,7 +1302,7 @@
                 password: sshPasswordInput.value
             };
 
-            if (payload.host === 'localhost' || payload.host === '127.0.0.1') {
+            if (payload.host === 'localhost' || payload.host === '127.0.0.1' || payload.host === '::1') {
                 const confirmed = window.confirm('检测到本机地址，将跳过 SSH 并切换为直连模式。是否继续？');
                 if (!confirmed) {
                     return;

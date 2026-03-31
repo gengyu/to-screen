@@ -47,8 +47,8 @@ export class ScreenService {
   private isCapturing = false;
   private isProcessingFrame = false;
   private captureTimeout: NodeJS.Timeout | null = null;
-  private readonly FPS = 12;
-  private readonly MIN_CAPTURE_INTERVAL_MS = 80;
+  private readonly FPS = 15;
+  private readonly MIN_CAPTURE_INTERVAL_MS = 50;
   private readonly MAX_CAPTURE_INTERVAL_MS = 1000;
   private callbacks: ((frame: FrameData) => void)[] = [];
   private rawCallbacks: ((frame: RawFrameData) => void)[] = [];
@@ -57,8 +57,8 @@ export class ScreenService {
   private readonly MAX_WIDTH = 1920;
   private readonly MAX_HEIGHT = 1080;
   private readonly DIFF_SAMPLE_STRIDE = 24;
-  private readonly DIFF_THRESHOLD = 0.012;
-  private readonly MAX_SILENCE_MS = 2000;
+  private readonly DIFF_THRESHOLD = 0.01;
+  private readonly MAX_SILENCE_MS = 900;
   private readonly MIN_QUALITY = 52;
   private readonly MAX_QUALITY = 82;
   private readonly TARGET_FRAME_BYTES = 110 * 1024;
@@ -808,13 +808,13 @@ export class ScreenService {
 
   private selectCaptureIntervalMs(): number {
     if (this.motionScore < 0.004) {
-      return 420;
+      return 180;
     }
     if (this.motionScore < 0.015) {
-      return 240;
+      return 120;
     }
     if (this.motionScore < 0.05) {
-      return 140;
+      return 80;
     }
     return 1000 / this.FPS;
   }

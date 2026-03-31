@@ -140,6 +140,7 @@ export class ConnectionController {
     const isDirectHost = this.isDirectHost(host);
 
     if (isDirectHost) {
+      this.remoteService.setDirectHost(host);
       this.remoteService.disconnect();
       await this.sshTunnelService.clearSession();
       await this.remoteService.reconnect();
@@ -208,7 +209,7 @@ export class ConnectionController {
 
   private isDirectHost(host: string): boolean {
     const normalizedHost = host.trim().toLowerCase();
-    return normalizedHost === 'localhost' || normalizedHost === '127.0.0.1';
+    return normalizedHost === 'localhost' || normalizedHost === '127.0.0.1' || normalizedHost === '::1';
   }
 
   private getPermissionSettingsUrl(permission: 'screen-recording' | 'accessibility'): string {

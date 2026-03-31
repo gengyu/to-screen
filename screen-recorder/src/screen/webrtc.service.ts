@@ -80,8 +80,8 @@ export class WebRtcService implements OnModuleDestroy {
     private readonly perfLogService: PerfLogService,
   ) {
     this.iceServers = this.parseIceServers(this.configService.get<string>('WEBRTC_ICE_SERVERS'));
-    this.maxBitrate = Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '3000000')) || 3000000;
-    this.maxFramerate = Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '10')) || 10;
+    this.maxBitrate = Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '4000000')) || 4000000;
+    this.maxFramerate = Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '15')) || 15;
     this.minFrameIntervalMs = Math.max(1, Math.round(1000 / Math.max(1, this.maxFramerate)));
     try {
       (this.videoTrack as unknown as { contentHint?: string }).contentHint = 'text';

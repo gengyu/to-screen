@@ -12,7 +12,7 @@ export class SshService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleInit(): Promise<void> {
     const host = this.configService.get<string>('SSH_HOST');
-    if (!host || host === 'localhost') {
+    if (!host || this.isDirectHost(host)) {
       this.logger.log('SSH reverse tunnel not configured, skipping');
       return;
     }
@@ -29,7 +29,7 @@ export class SshService implements OnModuleInit, OnModuleDestroy {
     const localPort = this.configService.get<number>('LOCAL_PORT', 8080);
     const remotePort = this.configService.get<number>('REMOTE_PORT', 9090);
 
-    if (!host) {
+    if (!host || this.isDirectHost(host)) {
       return;
     }
 
@@ -99,5 +99,10 @@ export class SshService implements OnModuleInit, OnModuleDestroy {
       this.sshProcess = null;
       this.logger.log('SSH reverse tunnel stopped');
     }
+  }
+
+  private isDirectHost(host: string): boolean {
+    const normalizedHost = host.trim().toLowerCase();
+    return normalizedHost === 'localhost' || normalizedHost === '127.0.0.1' || normalizedHost === '::1';
   }
 }
