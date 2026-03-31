@@ -456,7 +456,7 @@
             <div class="screen-viewport" id="screenViewport">
                 <div class="screen-scroll-area" id="screenScrollArea">
                     <div class="screen-stage" id="screenStage">
-                        <div class="screen-surface" id="screenSurface">
+                        <div class="screen-surface" id="screenSurface" tabindex="0">
                             <video id="screenVideo" class="screen-display hidden" autoplay playsinline muted></video>
                             <canvas id="screenCanvas" width="1920" height="1080"></canvas>
                             <div class="virtual-cursor" id="virtualCursor"></div>
@@ -583,6 +583,8 @@
         let frameLatencyTotal = 0;
         let frameLatencyMax = 0;
         let frameLatencySamples = 0;
+        let keyboardCaptureActive = false;
+        const pressedRemoteKeys = new Set();
         const MOUSE_MOVE_INTERVAL_MS = 16;
         const WEBRTC_RETRY_DELAY_MS = 1500;
         const WEBRTC_NEGOTIATION_TIMEOUT_MS = 10000;
@@ -1622,6 +1624,50 @@
             };
         }
 
+        function isEditableTarget(target) {
+            return target instanceof HTMLElement && !!target.closest('input, textarea, select, [contenteditable="true"]');
+        }
+
+        function activateKeyboardCapture() {
+            keyboardCaptureActive = true;
+            screenSurface.focus({ preventScroll: true });
+        }
+
+        function deactivateKeyboardCapture(releaseKeys = true) {
+            if (releaseKeys) {
+                releaseRemoteKeys();
+            }
+            keyboardCaptureActive = false;
+        }
+
+        function releaseRemoteKeys() {
+            if (!ws || ws.readyState !== WebSocket.OPEN || pressedRemoteKeys.size === 0) {
+                pressedRemoteKeys.clear();
+                return;
+            }
+
+            for (const key of pressedRemoteKeys) {
+                ws.send(JSON.stringify({ type: 'key_up', data: { key } }));
+            }
+            pressedRemoteKeys.clear();
+        }
+
+        function shouldHandleRemoteKeyboard(event) {
+            if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
+                return false;
+            }
+
+            if (!keyboardCaptureActive) {
+                return false;
+            }
+
+            if (isEditableTarget(event.target)) {
+                return false;
+            }
+
+            return true;
+        }
+
         function scheduleMouseMoveFlush() {
             if (mouseMoveFlushTimer !== null) {
                 return;
@@ -1678,6 +1724,7 @@
 
             target.addEventListener('mousedown', (e) => {
                 if (!isConnected || !ws) return;
+                activateKeyboardCapture();
                 e.preventDefault();
                 const button = ['left', 'middle', 'right'][e.button] || 'left';
                 const pointer = getPointerData(e);
@@ -1764,16 +1811,29 @@
 
         // Keyboard events
         document.addEventListener('keydown', (e) => {
-            if (!isConnected || !ws) return;
+            if (!shouldHandleRemoteKeyboard(e)) return;
             e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') {
+                e.stopImmediatePropagation();
+            }
+            if (e.repeat || pressedRemoteKeys.has(e.key)) {
+                return;
+            }
+            pressedRemoteKeys.add(e.key);
             ws.send(JSON.stringify({ type: 'key_down', data: { key: e.key } }));
-        });
+        }, true);
 
         document.addEventListener('keyup', (e) => {
-            if (!isConnected || !ws) return;
+            if (!shouldHandleRemoteKeyboard(e)) return;
             e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') {
+                e.stopImmediatePropagation();
+            }
+            pressedRemoteKeys.delete(e.key);
             ws.send(JSON.stringify({ type: 'key_up', data: { key: e.key } }));
-        });
+        }, true);
 
         // Button events
         connectBtn.addEventListener('click', connect);
@@ -1795,11 +1855,25 @@
 
         // Prevent default behavior for all keys when canvas is focused
         document.body.addEventListener('keydown', (e) => {
-            if (isConnected) {
+            if (isConnected && keyboardCaptureActive && !isEditableTarget(e.target)) {
                 const keysToPrevent = ['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '];
                 if (keysToPrevent.includes(e.key)) {
                     e.preventDefault();
                 }
+            }
+        });
+
+        sshForm.addEventListener('focusin', () => {
+            deactivateKeyboardCapture();
+        });
+
+        window.addEventListener('blur', () => {
+            deactivateKeyboardCapture();
+        });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                deactivateKeyboardCapture();
             }
         });
 

@@ -152,32 +152,7 @@ export class ScreenService {
       const rawReadyAt = performance.now();
       const sourceTimestamp = Date.now();
 
-      const rawFrame = {
-        data: rawPixels,
-        width: info.width,
-        height: info.height,
-        channels: info.channels,
-        sourceWidth: info.width,
-        sourceHeight: info.height,
-        timestamp: sourceTimestamp,
-      };
-      this.rawCallbacks.forEach((cb) => cb(rawFrame));
       this.inspectBlackFrame(rawPixels, info.width, info.height, info.channels);
-
-      if (this.callbacks.length === 0) {
-        this.recordCaptureMetrics({
-          isRawOnly: true,
-          isPartial: false,
-          wasSkipped: false,
-          screenshotMs: screenshotDoneAt - captureStartedAt,
-          rawPipelineMs: rawReadyAt - screenshotDoneAt,
-          encodeMs: 0,
-          totalMs: rawReadyAt - captureStartedAt,
-          partialPatchCount: 0,
-          motionScore: this.motionScore,
-        });
-        return;
-      }
 
       const diffRatio = this.calculateDiffRatio(rawPixels, info.width, info.height, info.channels);
       const now = Date.now();
@@ -194,6 +169,37 @@ export class ScreenService {
           rawPipelineMs: rawReadyAt - screenshotDoneAt,
           encodeMs: 0,
           totalMs: performance.now() - captureStartedAt,
+          partialPatchCount: 0,
+          motionScore: this.motionScore,
+        });
+        return;
+      }
+
+      const rawFrame = {
+        data: rawPixels,
+        width: info.width,
+        height: info.height,
+        channels: info.channels,
+        sourceWidth: info.width,
+        sourceHeight: info.height,
+        timestamp: sourceTimestamp,
+      };
+      this.rawCallbacks.forEach((cb) => cb(rawFrame));
+
+      if (this.callbacks.length === 0) {
+        this.previousSample = this.buildSample(rawPixels, info.width, info.height, info.channels);
+        this.previousRawFrame = Buffer.from(rawPixels);
+        this.skippedFramesSinceLastSend = 0;
+        this.lastSentAt = now;
+        this.forceFullFrame = false;
+        this.recordCaptureMetrics({
+          isRawOnly: true,
+          isPartial: false,
+          wasSkipped: false,
+          screenshotMs: screenshotDoneAt - captureStartedAt,
+          rawPipelineMs: rawReadyAt - screenshotDoneAt,
+          encodeMs: 0,
+          totalMs: rawReadyAt - captureStartedAt,
           partialPatchCount: 0,
           motionScore: this.motionScore,
         });
