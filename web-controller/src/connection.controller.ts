@@ -25,6 +25,7 @@ export class ConnectionController {
   getState() {
     return {
       mode: this.sshTunnelService.hasSession() ? 'ssh' : 'direct',
+      transport: this.remoteService.getTransportState(),
       ssh: this.sshTunnelService.getState(),
       remoteStatus: this.remoteService.getCurrentStatus(),
       remote: this.remoteService.getDebugState(),
@@ -64,6 +65,7 @@ export class ConnectionController {
     return {
       ok: true,
       mode,
+      transport: this.remoteService.getTransportState(),
       remoteStatus,
       remote,
       possibleIssues,

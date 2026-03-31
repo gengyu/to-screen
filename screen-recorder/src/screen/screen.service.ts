@@ -21,6 +21,16 @@ export interface FrameData {
   skippedFrames: number;
 }
 
+export interface RawFrameData {
+  data: Buffer;
+  width: number;
+  height: number;
+  channels: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  timestamp: number;
+}
+
 @Injectable()
 export class ScreenService {
   private readonly logger = new Logger(ScreenService.name);
@@ -29,6 +39,7 @@ export class ScreenService {
   private captureInterval: NodeJS.Timeout | null = null;
   private readonly FPS = 12;
   private callbacks: ((frame: FrameData) => void)[] = [];
+  private rawCallbacks: ((frame: RawFrameData) => void)[] = [];
 
   private readonly MAX_WIDTH = 1920;
   private readonly MAX_HEIGHT = 1080;
@@ -57,6 +68,16 @@ export class ScreenService {
     };
   }
 
+  onRawFrame(callback: (frame: RawFrameData) => void): () => void {
+    this.rawCallbacks.push(callback);
+    return () => {
+      const index = this.rawCallbacks.indexOf(callback);
+      if (index > -1) {
+        this.rawCallbacks.splice(index, 1);
+      }
+    };
+  }
+
   async captureScreen(): Promise<void> {
     if (this.isProcessingFrame) {
       return;
@@ -74,8 +95,24 @@ export class ScreenService {
 
       const { data: rawPixels, info } = await processedImage
         .clone()
+        .ensureAlpha()
         .raw()
         .toBuffer({ resolveWithObject: true });
+
+      const rawFrame = {
+        data: Buffer.from(rawPixels),
+        width: info.width,
+        height: info.height,
+        channels: info.channels,
+        sourceWidth: sourceMetadata.width || info.width,
+        sourceHeight: sourceMetadata.height || info.height,
+        timestamp: Date.now(),
+      };
+      this.rawCallbacks.forEach((cb) => cb(rawFrame));
+
+      if (this.callbacks.length === 0) {
+        return;
+      }
 
       const diffRatio = this.calculateDiffRatio(rawPixels, info.width, info.height, info.channels);
       const now = Date.now();

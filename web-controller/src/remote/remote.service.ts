@@ -3,10 +3,25 @@ import { ConfigService } from '@nestjs/config';
 import { WebSocket } from 'ws';
 import { SshTunnelService } from '../ssh-tunnel/ssh-tunnel.service';
 import { decodeFramePacket, FramePacketMetadata } from './frame-packet';
+import { parseStreamTransport, StreamTransportState } from './stream-transport';
 
 interface ControlMessage {
-  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up';
+  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up' | 'webrtc_signal';
   data: any;
+}
+
+interface WebRtcSignalEnvelope {
+  sessionId: string;
+  signal: {
+    type: 'offer' | 'answer' | 'ice_candidate' | 'close';
+    sdp?: string;
+    candidate?: {
+      candidate: string;
+      sdpMid?: string | null;
+      sdpMLineIndex?: number | null;
+      usernameFragment?: string | null;
+    };
+  };
 }
 
 @Injectable()
@@ -20,7 +35,17 @@ export class RemoteService implements OnModuleInit {
   private currentStatus = 'disconnected';
   private frameCallbacks: ((frame: Buffer, metadata: FramePacketMetadata) => void)[] = [];
   private statusCallbacks: ((status: string) => void)[] = [];
+  private signalCallbacks: ((payload: WebRtcSignalEnvelope) => void)[] = [];
   private directUrl: string;
+  private configuredTransport = parseStreamTransport(process.env.STREAM_TRANSPORT);
+  private remoteTransport: StreamTransportState = {
+    configured: this.configuredTransport,
+    active: this.configuredTransport,
+    webrtcReady: this.configuredTransport === 'webrtc',
+    iceServers: this.parseIceServers(process.env.WEBRTC_ICE_SERVERS),
+    maxBitrate: Number(process.env.WEBRTC_MAX_BITRATE || '6000000') || 6000000,
+    maxFramerate: Number(process.env.WEBRTC_MAX_FRAMERATE || '15') || 15,
+  };
   private receivedFrameCount = 0;
   private lastFrameAt: number | null = null;
   private lastFrameMetadata: FramePacketMetadata | null = null;
@@ -31,6 +56,15 @@ export class RemoteService implements OnModuleInit {
     private sshTunnelService: SshTunnelService,
   ) {
     this.directUrl = this.configService.get<string>('REMOTE_WS_URL', 'ws://localhost:8080');
+    this.configuredTransport = parseStreamTransport(this.configService.get<string>('STREAM_TRANSPORT'));
+    this.remoteTransport = {
+      configured: this.configuredTransport,
+      active: this.configuredTransport,
+      webrtcReady: this.configuredTransport === 'webrtc',
+      iceServers: this.parseIceServers(this.configService.get<string>('WEBRTC_ICE_SERVERS')),
+      maxBitrate: Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '6000000')) || 6000000,
+      maxFramerate: Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '15')) || 15,
+    };
   }
 
   onModuleInit(): void {
@@ -82,6 +116,21 @@ export class RemoteService implements OnModuleInit {
           const message = JSON.parse(data.toString());
           if (message.type === 'status') {
             this.notifyStatus(message.status);
+            return;
+          }
+          if (message.type === 'transport') {
+            this.remoteTransport = {
+              ...this.remoteTransport,
+              ...message.transport,
+              configured: this.configuredTransport,
+            };
+            return;
+          }
+          if (message.type === 'webrtc_signal' && message.sessionId && message.signal) {
+            this.signalCallbacks.forEach((cb) => cb({
+              sessionId: message.sessionId,
+              signal: message.signal,
+            }));
           }
         } catch (error) {
           this.logger.error('Failed to parse message:', error);
@@ -157,6 +206,16 @@ export class RemoteService implements OnModuleInit {
     }
   }
 
+  sendWebRtcSignal(sessionId: string, signal: WebRtcSignalEnvelope['signal']): void {
+    this.sendControl({
+      type: 'webrtc_signal',
+      data: {
+        sessionId,
+        signal,
+      },
+    });
+  }
+
   onFrame(callback: (frame: Buffer, metadata: FramePacketMetadata) => void): () => void {
     this.frameCallbacks.push(callback);
     return () => {
@@ -173,6 +232,16 @@ export class RemoteService implements OnModuleInit {
       const index = this.statusCallbacks.indexOf(callback);
       if (index > -1) {
         this.statusCallbacks.splice(index, 1);
+      }
+    };
+  }
+
+  onSignal(callback: (payload: WebRtcSignalEnvelope) => void): () => void {
+    this.signalCallbacks.push(callback);
+    return () => {
+      const index = this.signalCallbacks.indexOf(callback);
+      if (index > -1) {
+        this.signalCallbacks.splice(index, 1);
       }
     };
   }
@@ -203,6 +272,7 @@ export class RemoteService implements OnModuleInit {
     return {
       status: this.getCurrentStatus(),
       targetUrl: this.getTargetUrl(),
+      transport: this.getTransportState(),
       receivedFrameCount: this.receivedFrameCount,
       lastFrameAt: this.lastFrameAt,
       lastFrameMetadata: this.lastFrameMetadata,
@@ -244,10 +314,52 @@ export class RemoteService implements OnModuleInit {
     });
   }
 
+  getTransportState(): StreamTransportState {
+    return {
+      ...this.remoteTransport,
+      configured: this.configuredTransport,
+      active: this.configuredTransport === 'webrtc'
+        ? this.remoteTransport.active || 'webrtc'
+        : 'frames',
+      webrtcReady: this.configuredTransport === 'webrtc'
+        ? this.remoteTransport.webrtcReady !== false
+        : false,
+    };
+  }
+
   private getTargetUrl(): string {
     if (this.sshTunnelService.hasSession()) {
       return `ws://localhost:${this.sshTunnelService.getLocalPort()}`;
     }
     return this.directUrl;
+  }
+
+  private parseIceServers(rawValue?: string): StreamTransportState['iceServers'] {
+    if (!rawValue) {
+      return [{ urls: ['stun:stun.l.google.com:19302'] }];
+    }
+
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      return [{ urls: ['stun:stun.l.google.com:19302'] }];
+    }
+
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch (error) {
+        this.logger.warn('Failed to parse WEBRTC_ICE_SERVERS as JSON in web-controller, falling back to comma-separated URLs.');
+      }
+    }
+
+    return [{
+      urls: trimmed
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean),
+    }];
   }
 }

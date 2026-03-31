@@ -145,11 +145,19 @@
             border-radius: 14px;
             overflow: hidden;
         }
-        #screenCanvas {
+        .screen-display {
             display: block;
             cursor: none;
             image-rendering: auto;
             background: #020617;
+            width: 100%;
+            height: 100%;
+        }
+        .screen-display.hidden {
+            display: none;
+        }
+        #screenVideo {
+            object-fit: fill;
         }
         .virtual-cursor {
             position: absolute;
@@ -449,6 +457,7 @@
                 <div class="screen-scroll-area" id="screenScrollArea">
                     <div class="screen-stage" id="screenStage">
                         <div class="screen-surface" id="screenSurface">
+                            <video id="screenVideo" class="screen-display hidden" autoplay playsinline muted></video>
                             <canvas id="screenCanvas" width="1920" height="1080"></canvas>
                             <div class="virtual-cursor" id="virtualCursor"></div>
                         </div>
@@ -490,6 +499,7 @@
     <script>
         const canvas = document.getElementById('screenCanvas');
         const ctx = canvas.getContext('2d');
+        const video = document.getElementById('screenVideo');
         const screenViewport = document.getElementById('screenViewport');
         const screenScrollArea = document.getElementById('screenScrollArea');
         const screenStage = document.getElementById('screenStage');
@@ -540,6 +550,11 @@
         let lastStatsTime = performance.now();
         let pendingFrames = [];
         let currentFrameMeta = null;
+        let currentTransport = { configured: 'frames', active: 'frames', webrtcReady: false, iceServers: [] };
+        let browserSessionId = null;
+        let activeDisplayMode = 'frames';
+        let rtcPeerConnection = null;
+        let rtcNegotiationPending = false;
         let isDecoding = false;
         let scaleX = 1;
         let scaleY = 1;
@@ -574,34 +589,59 @@
             });
         }
 
+        function getDisplayDimensions() {
+            if (activeDisplayMode === 'webrtc' && video.videoWidth > 0 && video.videoHeight > 0) {
+                return {
+                    width: video.videoWidth,
+                    height: video.videoHeight,
+                    sourceWidth: video.videoWidth,
+                    sourceHeight: video.videoHeight
+                };
+            }
+
+            return {
+                width: currentFrameMeta?.width || canvas.width,
+                height: currentFrameMeta?.height || canvas.height,
+                sourceWidth: currentFrameMeta?.sourceWidth || canvas.width,
+                sourceHeight: currentFrameMeta?.sourceHeight || canvas.height
+            };
+        }
+
+        function getActiveDisplayElement() {
+            return activeDisplayMode === 'webrtc' ? video : canvas;
+        }
+
         function updateScale() {
-            const rect = canvas.getBoundingClientRect();
-            scaleX = canvas.width / rect.width;
-            scaleY = canvas.height / rect.height;
+            const rect = getActiveDisplayElement().getBoundingClientRect();
+            const dimensions = getDisplayDimensions();
+            scaleX = dimensions.width / Math.max(1, rect.width);
+            scaleY = dimensions.height / Math.max(1, rect.height);
         }
 
         function updateFitScale() {
             const viewportStyle = window.getComputedStyle(screenScrollArea);
             const paddingX = parseFloat(viewportStyle.paddingLeft) + parseFloat(viewportStyle.paddingRight);
             const paddingY = parseFloat(viewportStyle.paddingTop) + parseFloat(viewportStyle.paddingBottom);
+            const dimensions = getDisplayDimensions();
             const availableWidth = Math.max(1, screenViewport.clientWidth - paddingX);
             const availableHeight = Math.max(1, screenViewport.clientHeight - paddingY);
             fitScale = Math.min(
                 1,
-                availableWidth / Math.max(1, canvas.width),
-                availableHeight / Math.max(1, canvas.height)
+                availableWidth / Math.max(1, dimensions.width),
+                availableHeight / Math.max(1, dimensions.height)
             );
         }
 
         function applyZoom() {
             updateFitScale();
+            const dimensions = getDisplayDimensions();
             totalScale = Math.max(0.1, zoom * fitScale);
-            const scaledWidth = Math.max(1, Math.round(canvas.width * totalScale));
-            const scaledHeight = Math.max(1, Math.round(canvas.height * totalScale));
+            const scaledWidth = Math.max(1, Math.round(dimensions.width * totalScale));
+            const scaledHeight = Math.max(1, Math.round(dimensions.height * totalScale));
             screenStage.style.width = `${scaledWidth}px`;
             screenStage.style.height = `${scaledHeight}px`;
-            screenSurface.style.width = `${canvas.width}px`;
-            screenSurface.style.height = `${canvas.height}px`;
+            screenSurface.style.width = `${dimensions.width}px`;
+            screenSurface.style.height = `${dimensions.height}px`;
             screenSurface.style.transform = `scale(${totalScale})`;
             zoomLevelEl.textContent = `缩放: ${Math.round(totalScale * 100)}%`;
             updateScale();
@@ -654,9 +694,168 @@
             });
         }
 
+        function setActiveDisplayMode(mode) {
+            activeDisplayMode = mode === 'webrtc' ? 'webrtc' : 'frames';
+            canvas.classList.toggle('hidden', activeDisplayMode !== 'frames');
+            video.classList.toggle('hidden', activeDisplayMode !== 'webrtc');
+            if (activeDisplayMode === 'webrtc') {
+                fpsEl.textContent = '渲染 FPS: WebRTC';
+                transportRateEl.textContent = '传输速率: WebRTC';
+                frameSizeEl.textContent = '平均帧: WebRTC';
+                qualityEl.textContent = '质量: WebRTC';
+                diffRatioEl.textContent = '差异: WebRTC';
+                skipRateEl.textContent = '跳过帧: WebRTC';
+            }
+            requestAnimationFrame(() => {
+                applyZoom();
+            });
+        }
+
+        function updateTransportState(nextTransport) {
+            currentTransport = {
+                ...currentTransport,
+                ...(nextTransport || {})
+            };
+            if (currentTransport.configured === 'webrtc' && currentTransport.webrtcReady) {
+                setActiveDisplayMode('webrtc');
+                maybeStartWebRtc();
+                return;
+            }
+            teardownWebRtc(false);
+            setActiveDisplayMode('frames');
+        }
+
+        async function maybeStartWebRtc() {
+            if (
+                currentTransport.configured !== 'webrtc' ||
+                !currentTransport.webrtcReady ||
+                !ws ||
+                ws.readyState !== WebSocket.OPEN ||
+                !browserSessionId ||
+                rtcPeerConnection ||
+                rtcNegotiationPending
+            ) {
+                return;
+            }
+
+            rtcNegotiationPending = true;
+            try {
+                rtcPeerConnection = new RTCPeerConnection({
+                    iceServers: currentTransport.iceServers || []
+                });
+                rtcPeerConnection.addTransceiver('video', { direction: 'recvonly' });
+                rtcPeerConnection.onicecandidate = (event) => {
+                    if (!event.candidate || !ws || ws.readyState !== WebSocket.OPEN) {
+                        return;
+                    }
+                    ws.send(JSON.stringify({
+                        type: 'webrtc_signal',
+                        data: {
+                            signal: {
+                                type: 'ice_candidate',
+                                candidate: event.candidate.toJSON()
+                            }
+                        }
+                    }));
+                };
+                rtcPeerConnection.ontrack = (event) => {
+                    const [stream] = event.streams;
+                    if (stream && video.srcObject !== stream) {
+                        video.srcObject = stream;
+                    }
+                    setActiveDisplayMode('webrtc');
+                };
+                rtcPeerConnection.onconnectionstatechange = () => {
+                    if (!rtcPeerConnection) {
+                        return;
+                    }
+                    const state = rtcPeerConnection.connectionState;
+                    if (state === 'failed' || state === 'disconnected' || state === 'closed') {
+                        console.warn('WebRTC connection state:', state);
+                    }
+                };
+
+                const offer = await rtcPeerConnection.createOffer({
+                    offerToReceiveVideo: true
+                });
+                await rtcPeerConnection.setLocalDescription(offer);
+                ws.send(JSON.stringify({
+                    type: 'webrtc_signal',
+                    data: {
+                        signal: {
+                            type: 'offer',
+                            sdp: offer.sdp
+                        }
+                    }
+                }));
+            } catch (error) {
+                console.error('Start WebRTC failed:', error);
+                teardownWebRtc(false);
+            } finally {
+                rtcNegotiationPending = false;
+            }
+        }
+
+        async function handleWebRtcSignal(signal) {
+            if (!signal) {
+                return;
+            }
+            if (!rtcPeerConnection) {
+                if (signal.type === 'close') {
+                    teardownWebRtc(false);
+                }
+                return;
+            }
+
+            try {
+                if (signal.type === 'answer' && signal.sdp) {
+                    await rtcPeerConnection.setRemoteDescription({
+                        type: 'answer',
+                        sdp: signal.sdp
+                    });
+                    return;
+                }
+
+                if (signal.type === 'ice_candidate' && signal.candidate) {
+                    await rtcPeerConnection.addIceCandidate(signal.candidate);
+                    return;
+                }
+
+                if (signal.type === 'close') {
+                    teardownWebRtc(false);
+                }
+            } catch (error) {
+                console.error('Handle WebRTC signal failed:', error);
+            }
+        }
+
+        function teardownWebRtc(notifyRemote = true) {
+            if (notifyRemote && ws && ws.readyState === WebSocket.OPEN && browserSessionId) {
+                ws.send(JSON.stringify({
+                    type: 'webrtc_signal',
+                    data: {
+                        signal: {
+                            type: 'close'
+                        }
+                    }
+                }));
+            }
+
+            if (rtcPeerConnection) {
+                try {
+                    rtcPeerConnection.close();
+                } catch (error) {
+                    console.error('Close WebRTC failed:', error);
+                }
+                rtcPeerConnection = null;
+            }
+            if (video.srcObject) {
+                video.srcObject = null;
+            }
+        }
+
         function setVirtualCursor(displayX, displayY, options = {}) {
-            const displayWidth = currentFrameMeta?.width || canvas.width;
-            const displayHeight = currentFrameMeta?.height || canvas.height;
+            const { width: displayWidth, height: displayHeight } = getDisplayDimensions();
             virtualCursorState.x = Math.max(0, Math.min(displayWidth, Math.round(displayX)));
             virtualCursorState.y = Math.max(0, Math.min(displayHeight, Math.round(displayY)));
             virtualCursorState.visible = options.visible !== false;
@@ -703,6 +902,13 @@
                     const message = JSON.parse(event.data);
                     if (message.type === 'status') {
                         handleStatus(message.status);
+                    } else if (message.type === 'session') {
+                        browserSessionId = message.sessionId;
+                        maybeStartWebRtc();
+                    } else if (message.type === 'transport') {
+                        updateTransportState(message.transport);
+                    } else if (message.type === 'webrtc_signal') {
+                        handleWebRtcSignal(message.signal);
                     }
                     return;
                 }
@@ -717,6 +923,7 @@
             };
 
             ws.onclose = () => {
+                teardownWebRtc(false);
                 handleStatus('disconnected');
             };
 
@@ -726,6 +933,7 @@
         }
 
         function disconnect() {
+            teardownWebRtc(true);
             if (ws) {
                 ws.close();
                 ws = null;
@@ -743,6 +951,7 @@
                 connectBtn.disabled = true;
                 disconnectBtn.disabled = false;
                 sshCollapseBtn.disabled = false;
+                maybeStartWebRtc();
             } else if (status === 'connecting') {
                 statusDot.classList.remove('connected');
                 statusText.textContent = '连接中';
@@ -762,9 +971,11 @@
                 isSshPanelCollapsed = false;
                 pendingFrames = [];
                 currentFrameMeta = null;
+                browserSessionId = null;
                 isDecoding = false;
                 pendingMouseMove = null;
                 lastMouseMoveCoords = null;
+                teardownWebRtc(false);
                 if (mouseMoveFlushTimer !== null) {
                     window.clearTimeout(mouseMoveFlushTimer);
                     mouseMoveFlushTimer = null;
@@ -817,6 +1028,7 @@
                 sshSummaryEl.textContent = 'SSH 未配置，密码不会写入配置文件或浏览器存储。';
             }
 
+            updateTransportState(state.transport);
             handleStatus(state.remoteStatus || 'disconnected');
         }
 
@@ -998,6 +1210,9 @@
         }
 
         function queueFrame(arrayBuffer) {
+            if (currentTransport.configured === 'webrtc' && currentTransport.webrtcReady) {
+                return;
+            }
             const { metadata, payload } = decodeFramePacket(arrayBuffer);
             pendingFrames.push({ metadata, payload });
             if (pendingFrames.length > 8) {
@@ -1111,13 +1326,15 @@
         }
 
         function getPointerData(e) {
-            const rect = canvas.getBoundingClientRect();
-            const displayWidth = Math.max(1, currentFrameMeta?.width || canvas.width);
-            const displayHeight = Math.max(1, currentFrameMeta?.height || canvas.height);
+            const target = e.currentTarget || getActiveDisplayElement();
+            const rect = target.getBoundingClientRect();
+            const dimensions = getDisplayDimensions();
+            const displayWidth = Math.max(1, dimensions.width);
+            const displayHeight = Math.max(1, dimensions.height);
             const displayX = Math.max(0, Math.min(displayWidth - 1, Math.round((e.clientX - rect.left) * scaleX)));
             const displayY = Math.max(0, Math.min(displayHeight - 1, Math.round((e.clientY - rect.top) * scaleY)));
-            const sourceWidth = currentFrameMeta?.sourceWidth || canvas.width;
-            const sourceHeight = currentFrameMeta?.sourceHeight || canvas.height;
+            const sourceWidth = dimensions.sourceWidth;
+            const sourceHeight = dimensions.sourceHeight;
             return {
                 displayX,
                 displayY,
@@ -1172,60 +1389,70 @@
             ws.send(JSON.stringify({ type: 'mouse_move', data: withPointerContext(pointer) }));
         }
 
-        canvas.addEventListener('mousemove', (e) => {
-            if (!isConnected || !ws) return;
-            const pointer = getPointerData(e);
-            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
-            const now = performance.now();
-            if (
-                lastMouseMoveCoords &&
-                Math.abs(lastMouseMoveCoords.normalizedX - pointer.normalizedX) < 0.001 &&
-                Math.abs(lastMouseMoveCoords.normalizedY - pointer.normalizedY) < 0.001
-            ) {
-                return;
-            }
-            pendingMouseMove = pointer;
-            if (now - lastMouseMoveSentAt >= MOUSE_MOVE_INTERVAL_MS) {
-                flushMouseMove();
-                return;
-            }
-            scheduleMouseMoveFlush();
-        });
+        function bindPointerEvents(target) {
+            target.addEventListener('mousemove', (e) => {
+                if (!isConnected || !ws) return;
+                const pointer = getPointerData(e);
+                setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
+                const now = performance.now();
+                if (
+                    lastMouseMoveCoords &&
+                    Math.abs(lastMouseMoveCoords.normalizedX - pointer.normalizedX) < 0.001 &&
+                    Math.abs(lastMouseMoveCoords.normalizedY - pointer.normalizedY) < 0.001
+                ) {
+                    return;
+                }
+                pendingMouseMove = pointer;
+                if (now - lastMouseMoveSentAt >= MOUSE_MOVE_INTERVAL_MS) {
+                    flushMouseMove();
+                    return;
+                }
+                scheduleMouseMoveFlush();
+            });
 
-        canvas.addEventListener('mousedown', (e) => {
-            if (!isConnected || !ws) return;
-            e.preventDefault();
-            const button = ['left', 'middle', 'right'][e.button] || 'left';
-            const pointer = getPointerData(e);
-            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: true });
-            pendingMouseMove = pointer;
-            flushMouseMove(true);
-            ws.send(JSON.stringify({ type: 'mouse_down', data: { button, ...withPointerContext(pointer) } }));
-        });
+            target.addEventListener('mousedown', (e) => {
+                if (!isConnected || !ws) return;
+                e.preventDefault();
+                const button = ['left', 'middle', 'right'][e.button] || 'left';
+                const pointer = getPointerData(e);
+                setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: true });
+                pendingMouseMove = pointer;
+                flushMouseMove(true);
+                ws.send(JSON.stringify({ type: 'mouse_down', data: { button, ...withPointerContext(pointer) } }));
+            });
 
-        canvas.addEventListener('mouseup', (e) => {
-            if (!isConnected || !ws) return;
-            e.preventDefault();
-            const button = ['left', 'middle', 'right'][e.button] || 'left';
-            const pointer = getPointerData(e);
-            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
-            pendingMouseMove = pointer;
-            flushMouseMove(true);
-            ws.send(JSON.stringify({ type: 'mouse_up', data: { button, ...withPointerContext(pointer) } }));
-        });
+            target.addEventListener('mouseup', (e) => {
+                if (!isConnected || !ws) return;
+                e.preventDefault();
+                const button = ['left', 'middle', 'right'][e.button] || 'left';
+                const pointer = getPointerData(e);
+                setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
+                pendingMouseMove = pointer;
+                flushMouseMove(true);
+                ws.send(JSON.stringify({ type: 'mouse_up', data: { button, ...withPointerContext(pointer) } }));
+            });
 
-        canvas.addEventListener('dblclick', (e) => {
-            e.preventDefault();
-        });
+            target.addEventListener('dblclick', (e) => {
+                e.preventDefault();
+            });
 
-        canvas.addEventListener('contextmenu', (e) => {
-            e.preventDefault();
-        });
+            target.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+            });
 
-        canvas.addEventListener('mouseleave', () => {
-            if (!virtualCursorState.clicking) {
-                hideVirtualCursor();
-            }
+            target.addEventListener('mouseleave', () => {
+                if (!virtualCursorState.clicking) {
+                    hideVirtualCursor();
+                }
+            });
+        }
+
+        bindPointerEvents(canvas);
+        bindPointerEvents(video);
+
+        video.addEventListener('loadedmetadata', () => {
+            resolutionEl.textContent = `分辨率: ${video.videoWidth}x${video.videoHeight}`;
+            applyZoom();
         });
 
         // Keyboard events
