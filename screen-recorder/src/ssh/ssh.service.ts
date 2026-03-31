@@ -103,6 +103,6 @@ export class SshService implements OnModuleInit, OnModuleDestroy {
 
   private isDirectHost(host: string): boolean {
     const normalizedHost = host.trim().toLowerCase();
-    return normalizedHost === 'localhost' || normalizedHost === '127.0.0.1' || normalizedHost === '::1';
+    return normalizedHost === 'localhost';
   }
 }
