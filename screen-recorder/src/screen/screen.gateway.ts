@@ -6,12 +6,14 @@ import {
 } from '@nestjs/websockets';
 import { Server } from 'ws';
 import { Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ScreenService, FrameData } from './screen.service';
 import { mouse, keyboard, Button, Key, Point, screen } from '@nut-tree/nut-js';
 import { encodeFramePacket } from './frame-packet';
+import { WebRtcService } from './webrtc.service';
 
 interface ControlMessage {
-  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up';
+  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up' | 'webrtc_signal' | 'refresh';
   data: any;
 }
 
@@ -42,8 +44,27 @@ export class ScreenGateway implements OnGatewayConnection, OnGatewayDisconnect {
   private controlBoundsCache: ControlBounds | null = null;
   private controlBoundsFetchedAt = 0;
   private readonly CONTROL_BOUNDS_TTL_MS = 5000;
+  private readonly MAX_CLIENT_BUFFERED_BYTES = 256 * 1024;
+  private readonly transportMode: 'frames' | 'webrtc';
+  private lastWakeAttemptAt = 0;
 
-  constructor(private readonly screenService: ScreenService) {}
+  constructor(
+    private readonly screenService: ScreenService,
+    private readonly webRtcService: WebRtcService,
+    private readonly configService: ConfigService,
+  ) {
+    this.transportMode = this.configService.get<string>('STREAM_TRANSPORT', 'webrtc') === 'webrtc' ? 'webrtc' : 'frames';
+    this.webRtcService.onSignal(({ sessionId, signal }) => {
+      this.server.clients.forEach((client: any) => {
+        if (client.readyState === 1) {
+          client.send(JSON.stringify({ type: 'webrtc_signal', sessionId, signal }));
+        }
+      });
+    });
+    this.screenService.onBlackFrame((stats) => {
+      void this.wakeDisplay(stats);
+    });
+  }
 
   handleConnection(client: any) {
     this.logger.log(`Client connected: ${client.id || 'unknown'}`);
@@ -52,30 +73,51 @@ export class ScreenGateway implements OnGatewayConnection, OnGatewayDisconnect {
     if (!this.screenService.getStatus()) {
       this.screenService.startCapture();
     }
+    this.screenService.requestFullFrame();
     
     // Subscribe to frame updates
     const unsubscribe = this.screenService.onFrame((frame: FrameData) => {
-      if (client.readyState === 1) { // WebSocket.OPEN
-        client.send(encodeFramePacket({
-          format: frame.format,
-          width: frame.width,
-          height: frame.height,
-          sourceWidth: frame.sourceWidth,
-          sourceHeight: frame.sourceHeight,
-          frameWidth: frame.frameWidth,
-          frameHeight: frame.frameHeight,
-          offsetX: frame.offsetX,
-          offsetY: frame.offsetY,
-          isPartial: frame.isPartial,
-          timestamp: frame.timestamp,
-          bytes: frame.bytes,
-          quality: frame.quality,
-          diffRatio: frame.diffRatio,
-          skippedFrames: frame.skippedFrames,
-        }, frame.data), { binary: true });
-      }
-    });
+          if (client.readyState !== 1) {
+            return;
+          }
+
+          if (client.bufferedAmount > this.MAX_CLIENT_BUFFERED_BYTES) {
+            return;
+          }
+
+          client.send(encodeFramePacket({
+            format: frame.format,
+            width: frame.width,
+            height: frame.height,
+            sourceWidth: frame.sourceWidth,
+            sourceHeight: frame.sourceHeight,
+            frameWidth: frame.frameWidth,
+            frameHeight: frame.frameHeight,
+            offsetX: frame.offsetX,
+            offsetY: frame.offsetY,
+            isPartial: frame.isPartial,
+            patches: frame.patches,
+            timestamp: frame.timestamp,
+            bytes: frame.bytes,
+            quality: frame.quality,
+            diffRatio: frame.diffRatio,
+            skippedFrames: frame.skippedFrames,
+          }, frame.data), { binary: true });
+        });
     this.clientSubscriptions.set(client, unsubscribe);
+
+    if (client.readyState === 1) {
+      client.send(JSON.stringify({
+        type: 'transport',
+        transport: {
+          configured: this.transportMode,
+          active: this.transportMode,
+          webrtcReady: this.transportMode === 'webrtc',
+          note: this.transportMode === 'webrtc' ? 'WebRTC transport active' : undefined,
+          ...this.webRtcService.getTransportState(),
+        },
+      }));
+    }
 
     client.on('message', async (raw: Buffer, isBinary: boolean) => {
       if (isBinary) {
@@ -84,6 +126,14 @@ export class ScreenGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       try {
         const message = JSON.parse(raw.toString()) as ControlMessage;
+        if (message.type === 'webrtc_signal') {
+          const sessionId = typeof message.data?.sessionId === 'string' ? message.data.sessionId : '';
+          if (!sessionId) {
+            return;
+          }
+          await this.webRtcService.handleSignal(sessionId, message.data.signal);
+          return;
+        }
         await this.executeControl(message);
       } catch (error) {
         this.logger.error('Failed to handle control message:', error);
@@ -101,6 +151,7 @@ export class ScreenGateway implements OnGatewayConnection, OnGatewayDisconnect {
     
     // Stop capture if no clients
     if (this.server.clients.size === 0) {
+      this.webRtcService.closeAllSessions();
       this.screenService.stopCapture();
     }
   }
@@ -144,12 +195,43 @@ export class ScreenGateway implements OnGatewayConnection, OnGatewayDisconnect {
         case 'key_up':
           await this.releaseKey(msg.data.key);
           break;
+        case 'refresh':
+          this.screenService.requestFullFrame();
+          break;
         default:
           this.logger.warn('Unknown message type:', msg.type);
       }
     } catch (error) {
       this.logger.error('Control action failed:', error);
     }
+  }
+
+  private async wakeDisplay(stats: { avgLuma: number; variance: number; consecutiveFrames: number }): Promise<void> {
+    if (this.server.clients.size === 0) {
+      return;
+    }
+
+    const now = Date.now();
+    if (now - this.lastWakeAttemptAt < 10000) {
+      return;
+    }
+    this.lastWakeAttemptAt = now;
+
+    this.logger.warn(
+      `Detected mostly black frames, attempting display wake. avgLuma=${stats.avgLuma}, variance=${stats.variance}, consecutive=${stats.consecutiveFrames}`,
+    );
+
+    try {
+      await keyboard.pressKey(Key.LeftShift);
+      await keyboard.releaseKey(Key.LeftShift);
+    } catch (error) {
+      this.logger.error('Failed to send wake key event:', error);
+      return;
+    }
+
+    setTimeout(() => {
+      this.screenService.requestFullFrame();
+    }, 800);
   }
 
   private async tapKey(input: string): Promise<void> {

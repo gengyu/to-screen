@@ -8,9 +8,10 @@ import { Server } from 'ws';
 import { Logger } from '@nestjs/common';
 import { RemoteService } from './remote.service';
 import { encodeFramePacket } from './frame-packet';
+import { v4 as uuidv4 } from 'uuid';
 
 interface ControlMessage {
-  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up';
+  type: 'mouse_move' | 'mouse_click' | 'mouse_down' | 'mouse_up' | 'key_press' | 'key_down' | 'key_up' | 'webrtc_signal' | 'refresh';
   data: any;
 }
 
@@ -23,13 +24,14 @@ export class RemoteGateway implements OnGatewayConnection, OnGatewayDisconnect {
   server: Server;
 
   private readonly logger = new Logger(RemoteGateway.name);
-  private clientSubscriptions: Map<string, { unsubscribeFrame: () => void; unsubscribeStatus: () => void }> = new Map();
+  private clientSubscriptions: Map<string, { client: any; unsubscribeFrame: () => void; unsubscribeStatus: () => void; unsubscribeSignal: () => void }> = new Map();
 
   constructor(private readonly remoteService: RemoteService) {}
 
   handleConnection(client: any) {
-    const clientId = client.id || 'unknown';
+    const clientId = uuidv4();
     this.logger.log(`Browser client connected: ${clientId}`);
+    client.__sessionId = clientId;
 
     // Connect to remote screen server if not connected
     if (!this.remoteService.getConnectionStatus()) {
@@ -39,8 +41,12 @@ export class RemoteGateway implements OnGatewayConnection, OnGatewayDisconnect {
     // Send current connection status immediately
     const currentStatus = this.remoteService.getCurrentStatus();
     if (client.readyState === 1) {
+      client.send(JSON.stringify({ type: 'session', sessionId: clientId }));
+      client.send(JSON.stringify({ type: 'transport', transport: this.remoteService.getTransportState() }));
       client.send(JSON.stringify({ type: 'status', status: currentStatus }));
     }
+
+    this.remoteService.sendControl({ type: 'refresh', data: {} });
 
     // Subscribe to frame updates and forward to browser client
     const unsubscribeFrame = this.remoteService.onFrame((frame, metadata) => {
@@ -56,7 +62,16 @@ export class RemoteGateway implements OnGatewayConnection, OnGatewayDisconnect {
       }
     });
 
-    this.clientSubscriptions.set(clientId, { unsubscribeFrame, unsubscribeStatus });
+    const unsubscribeSignal = this.remoteService.onSignal((payload) => {
+      if (payload.sessionId !== clientId) {
+        return;
+      }
+      if (client.readyState === 1) {
+        client.send(JSON.stringify({ type: 'webrtc_signal', signal: payload.signal }));
+      }
+    });
+
+    this.clientSubscriptions.set(clientId, { client, unsubscribeFrame, unsubscribeStatus, unsubscribeSignal });
 
     client.on('message', (raw: Buffer, isBinary: boolean) => {
       if (isBinary) {
@@ -65,6 +80,10 @@ export class RemoteGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       try {
         const message = JSON.parse(raw.toString()) as ControlMessage;
+        if (message.type === 'webrtc_signal') {
+          this.remoteService.sendWebRtcSignal(clientId, message.data?.signal);
+          return;
+        }
         this.remoteService.sendControl(message);
       } catch (error) {
         this.logger.error('Failed to parse browser control message:', error);
@@ -73,14 +92,17 @@ export class RemoteGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   handleDisconnect(client: any) {
-    const clientId = client.id || 'unknown';
+    const clientId = client.__sessionId || 'unknown';
     this.logger.log(`Browser client disconnected: ${clientId}`);
 
     const subscriptions = this.clientSubscriptions.get(clientId);
     if (subscriptions) {
       subscriptions.unsubscribeFrame();
       subscriptions.unsubscribeStatus();
+      subscriptions.unsubscribeSignal();
       this.clientSubscriptions.delete(clientId);
     }
+
+    this.remoteService.sendWebRtcSignal(clientId, { type: 'close' });
   }
 }

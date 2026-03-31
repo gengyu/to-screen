@@ -29,6 +29,10 @@ cp .env.example .env
 
 - `PORT` - Web 服务器端口 (默认: 3000)
 - `REMOTE_WS_URL` - 远程 screen-recorder 的 WebSocket 地址
+- `STREAM_TRANSPORT` - 传输模式，支持 `frames` 或 `webrtc`，默认 `frames`
+- `WEBRTC_ICE_SERVERS` - WebRTC ICE 配置，需与 screen-recorder 保持一致
+- `WEBRTC_MAX_BITRATE` - WebRTC 视频发送最大码率展示配置，默认 `6000000`
+- `WEBRTC_MAX_FRAMERATE` - WebRTC 视频发送最大帧率展示配置，默认 `15`
 
 ## 使用
 

@@ -83,6 +83,15 @@ export class SshTunnelService implements OnModuleDestroy {
         port: this.sessionConfig.port,
         username: this.sessionConfig.username,
         password: this.sessionConfig.password,
+        tryKeyboard: true,
+        onKeyboardInteractive: (_name, _instructions, _lang, prompts, finish) => {
+          if (!prompts?.length) {
+            finish([]);
+            return;
+          }
+
+          finish(prompts.map(() => this.sessionConfig?.password || ''));
+        },
       });
 
       await this.startLocalForwardServer();

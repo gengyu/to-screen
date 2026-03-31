@@ -33,6 +33,10 @@ cp .env.example .env
 - `SSH_USERNAME` - SSH 用户名
 - `SSH_PASSWORD` - SSH 密码
 - `SSH_PRIVATE_KEY` - SSH 私钥路径（与密码二选一）
+- `STREAM_TRANSPORT` - 传输模式，支持 `frames` 或 `webrtc`
+- `WEBRTC_ICE_SERVERS` - WebRTC ICE 配置，支持 JSON 数组或逗号分隔的 STUN/TURN URL
+- `WEBRTC_MAX_BITRATE` - WebRTC 视频发送最大码率，默认 `6000000`
+- `WEBRTC_MAX_FRAMERATE` - WebRTC 视频发送最大帧率，默认 `15`
 
 ## 架构
 

@@ -145,11 +145,19 @@
             border-radius: 14px;
             overflow: hidden;
         }
-        #screenCanvas {
+        .screen-display {
             display: block;
             cursor: none;
             image-rendering: auto;
             background: #020617;
+            width: 100%;
+            height: 100%;
+        }
+        .screen-display.hidden {
+            display: none;
+        }
+        #screenVideo {
+            object-fit: fill;
         }
         .virtual-cursor {
             position: absolute;
@@ -431,11 +439,11 @@
                 </div>
                 <div class="field">
                     <label for="sshUsername">SSH 用户名</label>
-                    <input id="sshUsername" type="text" placeholder="root">
+                    <input id="sshUsername" name="username" type="text" placeholder="root" autocomplete="username">
                 </div>
                 <div class="field">
                     <label for="sshPassword">SSH 密码</label>
-                    <input id="sshPassword" type="password" placeholder="仅保存在服务端内存">
+                    <input id="sshPassword" name="current-password" type="password" placeholder="仅保存在服务端内存" autocomplete="current-password">
                 </div>
                 <button class="btn" type="submit" id="saveSshBtn">保存并连接</button>
                 <button class="btn" type="button" id="clearSshBtn">清除 SSH</button>
@@ -448,7 +456,8 @@
             <div class="screen-viewport" id="screenViewport">
                 <div class="screen-scroll-area" id="screenScrollArea">
                     <div class="screen-stage" id="screenStage">
-                        <div class="screen-surface" id="screenSurface">
+                        <div class="screen-surface" id="screenSurface" tabindex="0">
+                            <video id="screenVideo" class="screen-display hidden" autoplay playsinline muted></video>
                             <canvas id="screenCanvas" width="1920" height="1080"></canvas>
                             <div class="virtual-cursor" id="virtualCursor"></div>
                         </div>
@@ -490,6 +499,7 @@
     <script>
         const canvas = document.getElementById('screenCanvas');
         const ctx = canvas.getContext('2d');
+        const video = document.getElementById('screenVideo');
         const screenViewport = document.getElementById('screenViewport');
         const screenScrollArea = document.getElementById('screenScrollArea');
         const screenStage = document.getElementById('screenStage');
@@ -540,7 +550,23 @@
         let lastStatsTime = performance.now();
         let pendingFrames = [];
         let currentFrameMeta = null;
+        let currentTransport = { configured: 'frames', active: 'frames', webrtcReady: false, iceServers: [] };
+        let browserSessionId = null;
+        let activeDisplayMode = 'frames';
+        let rtcPeerConnection = null;
+        let rtcNegotiationPending = false;
+        let rtcRemoteDescriptionSet = false;
+        let rtcPendingCandidates = [];
+        let rtcRetryTimer = null;
+        let rtcNegotiationTimeout = null;
+        let rtcOfferStartedAt = 0;
+        let rtcFirstTrackReported = false;
+        let rtcPlaybackStarted = false;
+        let rtcConsecutiveFailures = 0;
+        let rtcReconnectCooldownUntil = 0;
         let isDecoding = false;
+        const copyCanvas = document.createElement('canvas');
+        const copyCtx = copyCanvas.getContext('2d');
         let scaleX = 1;
         let scaleY = 1;
         let zoom = 1;
@@ -554,7 +580,31 @@
         let virtualCursorState = { x: 0, y: 0, visible: false, clicking: false };
         let isWindowMode = false;
         let isSshPanelCollapsed = false;
+        let frameLatencyTotal = 0;
+        let frameLatencyMax = 0;
+        let frameLatencySamples = 0;
+        let keyboardCaptureActive = false;
+        const pressedRemoteKeys = new Set();
         const MOUSE_MOVE_INTERVAL_MS = 16;
+        const WEBRTC_RETRY_DELAY_MS = 1500;
+        const WEBRTC_NEGOTIATION_TIMEOUT_MS = 10000;
+        const WEBRTC_FAILURE_COOLDOWN_MS = 30000;
+        const WEBRTC_MAX_CONSECUTIVE_FAILURES = 3;
+
+        function reportClientMetric(type, payload = {}) {
+            fetch('/api/connection/client-metrics', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    type,
+                    browserSessionId,
+                    configuredTransport: currentTransport.configured,
+                    activeDisplayMode,
+                    clientTs: Date.now(),
+                    ...payload
+                })
+            }).catch(() => undefined);
+        }
 
         function syncSshPanel() {
             sshPanel.classList.toggle('collapsed', isSshPanelCollapsed);
@@ -574,34 +624,59 @@
             });
         }
 
+        function getDisplayDimensions() {
+            if (activeDisplayMode === 'webrtc' && video.videoWidth > 0 && video.videoHeight > 0) {
+                return {
+                    width: video.videoWidth,
+                    height: video.videoHeight,
+                    sourceWidth: video.videoWidth,
+                    sourceHeight: video.videoHeight
+                };
+            }
+
+            return {
+                width: currentFrameMeta?.width || canvas.width,
+                height: currentFrameMeta?.height || canvas.height,
+                sourceWidth: currentFrameMeta?.sourceWidth || canvas.width,
+                sourceHeight: currentFrameMeta?.sourceHeight || canvas.height
+            };
+        }
+
+        function getActiveDisplayElement() {
+            return activeDisplayMode === 'webrtc' ? video : canvas;
+        }
+
         function updateScale() {
-            const rect = canvas.getBoundingClientRect();
-            scaleX = canvas.width / rect.width;
-            scaleY = canvas.height / rect.height;
+            const rect = getActiveDisplayElement().getBoundingClientRect();
+            const dimensions = getDisplayDimensions();
+            scaleX = dimensions.width / Math.max(1, rect.width);
+            scaleY = dimensions.height / Math.max(1, rect.height);
         }
 
         function updateFitScale() {
             const viewportStyle = window.getComputedStyle(screenScrollArea);
             const paddingX = parseFloat(viewportStyle.paddingLeft) + parseFloat(viewportStyle.paddingRight);
             const paddingY = parseFloat(viewportStyle.paddingTop) + parseFloat(viewportStyle.paddingBottom);
+            const dimensions = getDisplayDimensions();
             const availableWidth = Math.max(1, screenViewport.clientWidth - paddingX);
             const availableHeight = Math.max(1, screenViewport.clientHeight - paddingY);
             fitScale = Math.min(
                 1,
-                availableWidth / Math.max(1, canvas.width),
-                availableHeight / Math.max(1, canvas.height)
+                availableWidth / Math.max(1, dimensions.width),
+                availableHeight / Math.max(1, dimensions.height)
             );
         }
 
         function applyZoom() {
             updateFitScale();
+            const dimensions = getDisplayDimensions();
             totalScale = Math.max(0.1, zoom * fitScale);
-            const scaledWidth = Math.max(1, Math.round(canvas.width * totalScale));
-            const scaledHeight = Math.max(1, Math.round(canvas.height * totalScale));
+            const scaledWidth = Math.max(1, Math.round(dimensions.width * totalScale));
+            const scaledHeight = Math.max(1, Math.round(dimensions.height * totalScale));
             screenStage.style.width = `${scaledWidth}px`;
             screenStage.style.height = `${scaledHeight}px`;
-            screenSurface.style.width = `${canvas.width}px`;
-            screenSurface.style.height = `${canvas.height}px`;
+            screenSurface.style.width = `${dimensions.width}px`;
+            screenSurface.style.height = `${dimensions.height}px`;
             screenSurface.style.transform = `scale(${totalScale})`;
             zoomLevelEl.textContent = `缩放: ${Math.round(totalScale * 100)}%`;
             updateScale();
@@ -654,9 +729,346 @@
             });
         }
 
+        function setActiveDisplayMode(mode) {
+            activeDisplayMode = mode === 'webrtc' ? 'webrtc' : 'frames';
+            canvas.classList.toggle('hidden', activeDisplayMode !== 'frames');
+            video.classList.toggle('hidden', activeDisplayMode !== 'webrtc');
+            if (activeDisplayMode === 'webrtc') {
+                fpsEl.textContent = '渲染 FPS: WebRTC';
+                transportRateEl.textContent = '传输速率: WebRTC';
+                frameSizeEl.textContent = '平均帧: WebRTC';
+                qualityEl.textContent = '质量: WebRTC';
+                diffRatioEl.textContent = '差异: WebRTC';
+                skipRateEl.textContent = '跳过帧: WebRTC';
+            } else if (currentTransport.configured === 'webrtc') {
+                fpsEl.textContent = '渲染 FPS: 等待 WebRTC';
+                transportRateEl.textContent = '传输速率: 等待 WebRTC';
+                frameSizeEl.textContent = '平均帧: 等待 WebRTC';
+            }
+            requestAnimationFrame(() => {
+                applyZoom();
+            });
+        }
+
+        function fallbackToFramesIfNeeded(reason) {
+            if (currentTransport.configured !== 'webrtc') {
+                return;
+            }
+            if (activeDisplayMode !== 'frames') {
+                setActiveDisplayMode('frames');
+            }
+            reportClientMetric('webrtc_video_fallback', {
+                reason,
+                readyState: video.readyState,
+                networkState: video.networkState,
+                paused: video.paused,
+                currentTime: Number(video.currentTime.toFixed(3))
+            });
+        }
+
+        function clearWebRtcRetryTimer() {
+            if (rtcRetryTimer === null) {
+                return;
+            }
+            window.clearTimeout(rtcRetryTimer);
+            rtcRetryTimer = null;
+        }
+
+        function clearWebRtcNegotiationTimeout() {
+            if (rtcNegotiationTimeout === null) {
+                return;
+            }
+            window.clearTimeout(rtcNegotiationTimeout);
+            rtcNegotiationTimeout = null;
+        }
+
+        function resetWebRtcFailureState() {
+            rtcConsecutiveFailures = 0;
+            rtcReconnectCooldownUntil = 0;
+        }
+
+        function scheduleWebRtcRetry(reason) {
+            if (
+                currentTransport.configured !== 'webrtc' ||
+                !currentTransport.webrtcReady ||
+                !isConnected
+            ) {
+                return;
+            }
+            if (rtcRetryTimer !== null) {
+                return;
+            }
+
+            rtcConsecutiveFailures += 1;
+            if (rtcConsecutiveFailures >= WEBRTC_MAX_CONSECUTIVE_FAILURES) {
+                rtcReconnectCooldownUntil = Date.now() + WEBRTC_FAILURE_COOLDOWN_MS;
+                reportClientMetric('webrtc_retry_paused', {
+                    reason,
+                    consecutiveFailures: rtcConsecutiveFailures,
+                    cooldownMs: WEBRTC_FAILURE_COOLDOWN_MS
+                });
+                return;
+            }
+
+            console.warn(`Scheduling WebRTC retry: ${reason}`);
+            reportClientMetric('webrtc_retry_scheduled', {
+                reason,
+                consecutiveFailures: rtcConsecutiveFailures
+            });
+            setActiveDisplayMode('frames');
+            rtcRetryTimer = window.setTimeout(() => {
+                rtcRetryTimer = null;
+                maybeStartWebRtc();
+            }, WEBRTC_RETRY_DELAY_MS);
+        }
+
+        function updateTransportState(nextTransport) {
+            currentTransport = {
+                ...currentTransport,
+                ...(nextTransport || {})
+            };
+            if (currentTransport.configured === 'webrtc' && currentTransport.webrtcReady) {
+                maybeStartWebRtc();
+                return;
+            }
+            teardownWebRtc(false);
+            setActiveDisplayMode('frames');
+        }
+
+        async function maybeStartWebRtc() {
+            if (
+                currentTransport.configured !== 'webrtc' ||
+                !currentTransport.webrtcReady ||
+                !ws ||
+                ws.readyState !== WebSocket.OPEN ||
+                !browserSessionId ||
+                rtcPeerConnection ||
+                rtcNegotiationPending
+            ) {
+                return;
+            }
+
+            if (rtcReconnectCooldownUntil > Date.now()) {
+                return;
+            }
+
+            rtcNegotiationPending = true;
+            clearWebRtcRetryTimer();
+            try {
+                rtcOfferStartedAt = performance.now();
+                rtcFirstTrackReported = false;
+                rtcPlaybackStarted = false;
+                rtcPeerConnection = new RTCPeerConnection({
+                    iceServers: currentTransport.iceServers || []
+                });
+                rtcPendingCandidates = [];
+                rtcRemoteDescriptionSet = false;
+                const videoTransceiver = rtcPeerConnection.addTransceiver('video', { direction: 'recvonly' });
+                if (typeof videoTransceiver.setCodecPreferences === 'function' && window.RTCRtpReceiver?.getCapabilities) {
+                    const capabilities = window.RTCRtpReceiver.getCapabilities('video');
+                    const codecs = Array.isArray(capabilities?.codecs) ? capabilities.codecs : [];
+                    const preferredCodecs = [];
+                    ['video/AV1', 'video/VP9', 'video/H264'].forEach((mimeType) => {
+                        codecs.forEach((codec) => {
+                            if (codec.mimeType === mimeType) {
+                                preferredCodecs.push(codec);
+                            }
+                        });
+                    });
+                    codecs.forEach((codec) => {
+                        if (!preferredCodecs.includes(codec)) {
+                            preferredCodecs.push(codec);
+                        }
+                    });
+                    if (preferredCodecs.length > 0) {
+                        videoTransceiver.setCodecPreferences(preferredCodecs);
+                        reportClientMetric('webrtc_codec_preferences', {
+                            codecs: preferredCodecs.slice(0, 6).map((codec) => codec.mimeType)
+                        });
+                    }
+                }
+                rtcPeerConnection.onicecandidate = (event) => {
+                    if (!event.candidate || !ws || ws.readyState !== WebSocket.OPEN) {
+                        return;
+                    }
+                    ws.send(JSON.stringify({
+                        type: 'webrtc_signal',
+                        data: {
+                            signal: {
+                                type: 'ice_candidate',
+                                candidate: event.candidate.toJSON()
+                            }
+                        }
+                    }));
+                };
+                rtcPeerConnection.ontrack = (event) => {
+                    const [stream] = event.streams;
+                    if (stream && video.srcObject !== stream) {
+                        video.srcObject = stream;
+                    }
+                    if (!rtcFirstTrackReported) {
+                        rtcFirstTrackReported = true;
+                        reportClientMetric('webrtc_track_received', {
+                            elapsedMs: Number((performance.now() - rtcOfferStartedAt).toFixed(2))
+                        });
+                    }
+                    const playPromise = video.play();
+                    if (playPromise && typeof playPromise.catch === 'function') {
+                        playPromise.catch((error) => {
+                            reportClientMetric('webrtc_video_play_rejected', {
+                                message: error?.message || String(error)
+                            });
+                        });
+                    }
+                };
+                rtcPeerConnection.onconnectionstatechange = () => {
+                    if (!rtcPeerConnection) {
+                        return;
+                    }
+                    const state = rtcPeerConnection.connectionState;
+                    reportClientMetric('webrtc_connection_state', {
+                        state,
+                        elapsedMs: rtcOfferStartedAt ? Number((performance.now() - rtcOfferStartedAt).toFixed(2)) : null
+                    });
+                    if (state === 'connected') {
+                        clearWebRtcNegotiationTimeout();
+                        resetWebRtcFailureState();
+                        if (rtcPlaybackStarted) {
+                            setActiveDisplayMode('webrtc');
+                        }
+                        return;
+                    }
+                    if (state === 'failed' || state === 'closed') {
+                        console.warn('WebRTC connection state:', state);
+                        teardownWebRtc(true);
+                        scheduleWebRtcRetry(state);
+                        return;
+                    }
+                    if (state === 'disconnected') {
+                        console.warn('WebRTC connection state:', state);
+                        teardownWebRtc(true);
+                        scheduleWebRtcRetry(state);
+                    }
+                };
+
+                const offer = await rtcPeerConnection.createOffer({
+                    offerToReceiveVideo: true
+                });
+                await rtcPeerConnection.setLocalDescription(offer);
+                ws.send(JSON.stringify({
+                    type: 'webrtc_signal',
+                    data: {
+                        signal: {
+                            type: 'offer',
+                            sdp: offer.sdp
+                        }
+                    }
+                }));
+                reportClientMetric('webrtc_offer_sent', {
+                    iceServerCount: Array.isArray(currentTransport.iceServers) ? currentTransport.iceServers.length : 0
+                });
+                clearWebRtcNegotiationTimeout();
+                rtcNegotiationTimeout = window.setTimeout(() => {
+                    console.warn('WebRTC negotiation timed out');
+                    reportClientMetric('webrtc_negotiation_timeout');
+                    teardownWebRtc(true);
+                    scheduleWebRtcRetry('timeout');
+                }, WEBRTC_NEGOTIATION_TIMEOUT_MS);
+            } catch (error) {
+                console.error('Start WebRTC failed:', error);
+                reportClientMetric('webrtc_start_failed', {
+                    message: error?.message || String(error)
+                });
+                teardownWebRtc(true);
+                scheduleWebRtcRetry('start_failed');
+            } finally {
+                rtcNegotiationPending = false;
+            }
+        }
+
+        async function handleWebRtcSignal(signal) {
+            if (!signal) {
+                return;
+            }
+            if (!rtcPeerConnection) {
+                if (signal.type === 'close') {
+                    teardownWebRtc(false);
+                }
+                return;
+            }
+
+            try {
+                if (signal.type === 'answer' && signal.sdp) {
+                    await rtcPeerConnection.setRemoteDescription({
+                        type: 'answer',
+                        sdp: signal.sdp
+                    });
+                    reportClientMetric('webrtc_answer_received', {
+                        elapsedMs: Number((performance.now() - rtcOfferStartedAt).toFixed(2))
+                    });
+                    rtcRemoteDescriptionSet = true;
+                    while (rtcPendingCandidates.length > 0) {
+                        const candidate = rtcPendingCandidates.shift();
+                        await rtcPeerConnection.addIceCandidate(candidate);
+                    }
+                    return;
+                }
+
+                if (signal.type === 'ice_candidate' && signal.candidate) {
+                    if (!rtcRemoteDescriptionSet) {
+                        rtcPendingCandidates.push(signal.candidate);
+                        return;
+                    }
+                    await rtcPeerConnection.addIceCandidate(signal.candidate);
+                    return;
+                }
+
+                if (signal.type === 'close') {
+                    reportClientMetric('webrtc_remote_close');
+                    teardownWebRtc(false);
+                    scheduleWebRtcRetry('remote_close');
+                }
+            } catch (error) {
+                console.error('Handle WebRTC signal failed:', error);
+                reportClientMetric('webrtc_signal_error', {
+                    message: error?.message || String(error)
+                });
+                teardownWebRtc(true);
+                scheduleWebRtcRetry('signal_error');
+            }
+        }
+
+        function teardownWebRtc(notifyRemote = true) {
+            clearWebRtcNegotiationTimeout();
+            if (notifyRemote && ws && ws.readyState === WebSocket.OPEN && browserSessionId) {
+                ws.send(JSON.stringify({
+                    type: 'webrtc_signal',
+                    data: {
+                        signal: {
+                            type: 'close'
+                        }
+                    }
+                }));
+            }
+
+            if (rtcPeerConnection) {
+                try {
+                    rtcPeerConnection.close();
+                } catch (error) {
+                    console.error('Close WebRTC failed:', error);
+                }
+                rtcPeerConnection = null;
+            }
+            if (video.srcObject) {
+                video.srcObject = null;
+            }
+            rtcPlaybackStarted = false;
+            rtcRemoteDescriptionSet = false;
+            rtcPendingCandidates = [];
+        }
+
         function setVirtualCursor(displayX, displayY, options = {}) {
-            const displayWidth = currentFrameMeta?.width || canvas.width;
-            const displayHeight = currentFrameMeta?.height || canvas.height;
+            const { width: displayWidth, height: displayHeight } = getDisplayDimensions();
             virtualCursorState.x = Math.max(0, Math.min(displayWidth, Math.round(displayX)));
             virtualCursorState.y = Math.max(0, Math.min(displayHeight, Math.round(displayY)));
             virtualCursorState.visible = options.visible !== false;
@@ -703,6 +1115,13 @@
                     const message = JSON.parse(event.data);
                     if (message.type === 'status') {
                         handleStatus(message.status);
+                    } else if (message.type === 'session') {
+                        browserSessionId = message.sessionId;
+                        maybeStartWebRtc();
+                    } else if (message.type === 'transport') {
+                        updateTransportState(message.transport);
+                    } else if (message.type === 'webrtc_signal') {
+                        handleWebRtcSignal(message.signal);
                     }
                     return;
                 }
@@ -717,6 +1136,8 @@
             };
 
             ws.onclose = () => {
+                clearWebRtcRetryTimer();
+                teardownWebRtc(false);
                 handleStatus('disconnected');
             };
 
@@ -726,6 +1147,8 @@
         }
 
         function disconnect() {
+            clearWebRtcRetryTimer();
+            teardownWebRtc(true);
             if (ws) {
                 ws.close();
                 ws = null;
@@ -743,6 +1166,7 @@
                 connectBtn.disabled = true;
                 disconnectBtn.disabled = false;
                 sshCollapseBtn.disabled = false;
+                maybeStartWebRtc();
             } else if (status === 'connecting') {
                 statusDot.classList.remove('connected');
                 statusText.textContent = '连接中';
@@ -762,9 +1186,13 @@
                 isSshPanelCollapsed = false;
                 pendingFrames = [];
                 currentFrameMeta = null;
+                browserSessionId = null;
                 isDecoding = false;
                 pendingMouseMove = null;
                 lastMouseMoveCoords = null;
+                resetWebRtcFailureState();
+                clearWebRtcRetryTimer();
+                teardownWebRtc(false);
                 if (mouseMoveFlushTimer !== null) {
                     window.clearTimeout(mouseMoveFlushTimer);
                     mouseMoveFlushTimer = null;
@@ -817,6 +1245,7 @@
                 sshSummaryEl.textContent = 'SSH 未配置，密码不会写入配置文件或浏览器存储。';
             }
 
+            updateTransportState(state.transport);
             handleStatus(state.remoteStatus || 'disconnected');
         }
 
@@ -875,7 +1304,13 @@
                 password: sshPasswordInput.value
             };
 
-            if (payload.host === 'localhost' || payload.host === '127.0.0.1') {
+            if (payload.host !== 'localhost' && (!payload.username || !payload.password)) {
+                sshSummaryEl.textContent = 'SSH 用户名和密码不能为空';
+                handleStatus('error');
+                return;
+            }
+
+            if (payload.host === 'localhost') {
                 const confirmed = window.confirm('检测到本机地址，将跳过 SSH 并切换为直连模式。是否继续？');
                 if (!confirmed) {
                     return;
@@ -994,25 +1429,33 @@
             const headerEnd = headerStart + headerLength;
             const metadata = JSON.parse(new TextDecoder().decode(buffer.slice(headerStart, headerEnd)));
             const payload = buffer.slice(headerEnd);
+            if (!Array.isArray(metadata.patches) || metadata.patches.length === 0) {
+                metadata.patches = [{
+                    frameWidth: metadata.frameWidth || metadata.width,
+                    frameHeight: metadata.frameHeight || metadata.height,
+                    offsetX: metadata.offsetX || 0,
+                    offsetY: metadata.offsetY || 0,
+                    byteOffset: 0,
+                    byteLength: payload.byteLength
+                }];
+            }
             return { metadata, payload };
         }
 
         function queueFrame(arrayBuffer) {
+            if (activeDisplayMode === 'webrtc') {
+                return;
+            }
             const { metadata, payload } = decodeFramePacket(arrayBuffer);
-            pendingFrames.push({ metadata, payload });
-            if (pendingFrames.length > 8) {
-                let latestFullFrameIndex = -1;
-                for (let i = pendingFrames.length - 1; i >= 0; i -= 1) {
-                    if (!pendingFrames[i].metadata.isPartial) {
-                        latestFullFrameIndex = i;
-                        break;
-                    }
-                }
-                if (latestFullFrameIndex > 0) {
-                    pendingFrames = pendingFrames.slice(latestFullFrameIndex);
+            if (metadata.isPartial && pendingFrames.length > 0) {
+                const latestQueuedFrame = pendingFrames[pendingFrames.length - 1];
+                if (!latestQueuedFrame.metadata.isPartial) {
+                    pendingFrames = [latestQueuedFrame, { metadata, payload }];
                 } else {
-                    pendingFrames = pendingFrames.slice(-8);
+                    pendingFrames = [{ metadata, payload }];
                 }
+            } else {
+                pendingFrames = [{ metadata, payload }];
             }
             receivedFrames += 1;
             receivedBytes += metadata.bytes || payload.byteLength;
@@ -1045,9 +1488,6 @@
             isDecoding = true;
 
             try {
-                const blob = new Blob([payload], { type: metadata.format || 'image/webp' });
-                const bitmap = await createImageBitmap(blob);
-
                 if (canvas.width !== metadata.width || canvas.height !== metadata.height) {
                     canvas.width = metadata.width;
                     canvas.height = metadata.height;
@@ -1056,23 +1496,53 @@
                     applyZoom();
                 }
 
+                const patchBitmaps = await Promise.all(metadata.patches.map(async (patch) => {
+                    if (patch.kind === 'copy') {
+                        return { bitmap: null, patch };
+                    }
+                    const patchPayload = payload.slice(patch.byteOffset, patch.byteOffset + patch.byteLength);
+                    const blob = new Blob([patchPayload], { type: metadata.format || 'image/webp' });
+                    const bitmap = await createImageBitmap(blob);
+                    return { bitmap, patch };
+                }));
+
                 if (!metadata.isPartial) {
                     ctx.clearRect(0, 0, canvas.width, canvas.height);
                 }
 
-                ctx.drawImage(
-                    bitmap,
-                    metadata.offsetX || 0,
-                    metadata.offsetY || 0,
-                    metadata.frameWidth || metadata.width,
-                    metadata.frameHeight || metadata.height
-                );
-                bitmap.close();
+                patchBitmaps.forEach(({ bitmap, patch }) => {
+                    if (patch.kind === 'copy') {
+                        if (!copyCtx) {
+                            return;
+                        }
+                        const frameWidth = patch.frameWidth || metadata.width;
+                        const frameHeight = patch.frameHeight || metadata.height;
+                        const sourceX = patch.sourceX || 0;
+                        const sourceY = patch.sourceY || 0;
+                        copyCanvas.width = frameWidth;
+                        copyCanvas.height = frameHeight;
+                        copyCtx.clearRect(0, 0, frameWidth, frameHeight);
+                        copyCtx.drawImage(canvas, sourceX, sourceY, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
+                        ctx.drawImage(copyCanvas, patch.offsetX || 0, patch.offsetY || 0, frameWidth, frameHeight);
+                        return;
+                    }
+                    ctx.drawImage(
+                        bitmap,
+                        patch.offsetX || 0,
+                        patch.offsetY || 0,
+                        patch.frameWidth || metadata.width,
+                        patch.frameHeight || metadata.height
+                    );
+                    bitmap.close();
+                });
                 currentFrameMeta = metadata;
                 renderVirtualCursor();
 
                 frameCount += 1;
                 const latency = Date.now() - metadata.timestamp;
+                frameLatencyTotal += latency;
+                frameLatencyMax = Math.max(frameLatencyMax, latency);
+                frameLatencySamples += 1;
                 latencyEl.textContent = `延迟: ${latency}ms`;
                 qualityEl.textContent = `质量: Q${metadata.quality}`;
                 diffRatioEl.textContent = `差异: ${(metadata.diffRatio * 100).toFixed(1)}%`;
@@ -1102,22 +1572,37 @@
             transportRateEl.textContent = `传输速率: ${kbps} KB/s`;
             frameSizeEl.textContent = `平均帧: ${avgFrameKb} KB`;
             skipRateEl.textContent = `跳过帧: ${skipRate}%`;
+            if (activeDisplayMode === 'frames' && frameLatencySamples > 0) {
+                reportClientMetric('frames_render_summary', {
+                    fps,
+                    transportRateKBps: Number(kbps),
+                    avgFrameKb: Number(avgFrameKb),
+                    skipRate: Number(skipRate),
+                    avgLatencyMs: Number((frameLatencyTotal / frameLatencySamples).toFixed(2)),
+                    maxLatencyMs: Number(frameLatencyMax.toFixed(2))
+                });
+            }
 
             frameCount = 0;
             receivedFrames = 0;
             receivedBytes = 0;
             skippedFrames = 0;
+            frameLatencyTotal = 0;
+            frameLatencyMax = 0;
+            frameLatencySamples = 0;
             lastStatsTime = now;
         }
 
         function getPointerData(e) {
-            const rect = canvas.getBoundingClientRect();
-            const displayWidth = Math.max(1, currentFrameMeta?.width || canvas.width);
-            const displayHeight = Math.max(1, currentFrameMeta?.height || canvas.height);
+            const target = e.currentTarget || getActiveDisplayElement();
+            const rect = target.getBoundingClientRect();
+            const dimensions = getDisplayDimensions();
+            const displayWidth = Math.max(1, dimensions.width);
+            const displayHeight = Math.max(1, dimensions.height);
             const displayX = Math.max(0, Math.min(displayWidth - 1, Math.round((e.clientX - rect.left) * scaleX)));
             const displayY = Math.max(0, Math.min(displayHeight - 1, Math.round((e.clientY - rect.top) * scaleY)));
-            const sourceWidth = currentFrameMeta?.sourceWidth || canvas.width;
-            const sourceHeight = currentFrameMeta?.sourceHeight || canvas.height;
+            const sourceWidth = dimensions.sourceWidth;
+            const sourceHeight = dimensions.sourceHeight;
             return {
                 displayX,
                 displayY,
@@ -1137,6 +1622,50 @@
                 sourceWidth: pointer.sourceWidth,
                 sourceHeight: pointer.sourceHeight
             };
+        }
+
+        function isEditableTarget(target) {
+            return target instanceof HTMLElement && !!target.closest('input, textarea, select, [contenteditable="true"]');
+        }
+
+        function activateKeyboardCapture() {
+            keyboardCaptureActive = true;
+            screenSurface.focus({ preventScroll: true });
+        }
+
+        function deactivateKeyboardCapture(releaseKeys = true) {
+            if (releaseKeys) {
+                releaseRemoteKeys();
+            }
+            keyboardCaptureActive = false;
+        }
+
+        function releaseRemoteKeys() {
+            if (!ws || ws.readyState !== WebSocket.OPEN || pressedRemoteKeys.size === 0) {
+                pressedRemoteKeys.clear();
+                return;
+            }
+
+            for (const key of pressedRemoteKeys) {
+                ws.send(JSON.stringify({ type: 'key_up', data: { key } }));
+            }
+            pressedRemoteKeys.clear();
+        }
+
+        function shouldHandleRemoteKeyboard(event) {
+            if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
+                return false;
+            }
+
+            if (!keyboardCaptureActive) {
+                return false;
+            }
+
+            if (isEditableTarget(event.target)) {
+                return false;
+            }
+
+            return true;
         }
 
         function scheduleMouseMoveFlush() {
@@ -1172,74 +1701,139 @@
             ws.send(JSON.stringify({ type: 'mouse_move', data: withPointerContext(pointer) }));
         }
 
-        canvas.addEventListener('mousemove', (e) => {
-            if (!isConnected || !ws) return;
-            const pointer = getPointerData(e);
-            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
-            const now = performance.now();
-            if (
-                lastMouseMoveCoords &&
-                Math.abs(lastMouseMoveCoords.normalizedX - pointer.normalizedX) < 0.001 &&
-                Math.abs(lastMouseMoveCoords.normalizedY - pointer.normalizedY) < 0.001
-            ) {
-                return;
+        function bindPointerEvents(target) {
+            target.addEventListener('mousemove', (e) => {
+                if (!isConnected || !ws) return;
+                const pointer = getPointerData(e);
+                setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
+                const now = performance.now();
+                if (
+                    lastMouseMoveCoords &&
+                    Math.abs(lastMouseMoveCoords.normalizedX - pointer.normalizedX) < 0.001 &&
+                    Math.abs(lastMouseMoveCoords.normalizedY - pointer.normalizedY) < 0.001
+                ) {
+                    return;
+                }
+                pendingMouseMove = pointer;
+                if (now - lastMouseMoveSentAt >= MOUSE_MOVE_INTERVAL_MS) {
+                    flushMouseMove();
+                    return;
+                }
+                scheduleMouseMoveFlush();
+            });
+
+            target.addEventListener('mousedown', (e) => {
+                if (!isConnected || !ws) return;
+                activateKeyboardCapture();
+                e.preventDefault();
+                const button = ['left', 'middle', 'right'][e.button] || 'left';
+                const pointer = getPointerData(e);
+                setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: true });
+                pendingMouseMove = pointer;
+                flushMouseMove(true);
+                ws.send(JSON.stringify({ type: 'mouse_down', data: { button, ...withPointerContext(pointer) } }));
+            });
+
+            target.addEventListener('mouseup', (e) => {
+                if (!isConnected || !ws) return;
+                e.preventDefault();
+                const button = ['left', 'middle', 'right'][e.button] || 'left';
+                const pointer = getPointerData(e);
+                setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
+                pendingMouseMove = pointer;
+                flushMouseMove(true);
+                ws.send(JSON.stringify({ type: 'mouse_up', data: { button, ...withPointerContext(pointer) } }));
+            });
+
+            target.addEventListener('dblclick', (e) => {
+                e.preventDefault();
+            });
+
+            target.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+            });
+
+            target.addEventListener('mouseleave', () => {
+                if (!virtualCursorState.clicking) {
+                    hideVirtualCursor();
+                }
+            });
+        }
+
+        bindPointerEvents(canvas);
+        bindPointerEvents(video);
+
+        video.addEventListener('loadedmetadata', () => {
+            resolutionEl.textContent = `分辨率: ${video.videoWidth}x${video.videoHeight}`;
+            reportClientMetric('webrtc_video_metadata', {
+                width: video.videoWidth,
+                height: video.videoHeight,
+                elapsedMs: rtcOfferStartedAt ? Number((performance.now() - rtcOfferStartedAt).toFixed(2)) : null
+            });
+            const playPromise = video.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch(() => undefined);
             }
-            pendingMouseMove = pointer;
-            if (now - lastMouseMoveSentAt >= MOUSE_MOVE_INTERVAL_MS) {
-                flushMouseMove();
-                return;
+            applyZoom();
+        });
+
+        video.addEventListener('playing', () => {
+            clearWebRtcNegotiationTimeout();
+            rtcPlaybackStarted = true;
+            resetWebRtcFailureState();
+            setActiveDisplayMode('webrtc');
+            reportClientMetric('webrtc_video_playing', {
+                width: video.videoWidth,
+                height: video.videoHeight,
+                elapsedMs: rtcOfferStartedAt ? Number((performance.now() - rtcOfferStartedAt).toFixed(2)) : null
+            });
+        });
+
+        video.addEventListener('waiting', () => {
+            if (rtcPlaybackStarted) {
+                fallbackToFramesIfNeeded('waiting');
             }
-            scheduleMouseMoveFlush();
         });
 
-        canvas.addEventListener('mousedown', (e) => {
-            if (!isConnected || !ws) return;
-            e.preventDefault();
-            const button = ['left', 'middle', 'right'][e.button] || 'left';
-            const pointer = getPointerData(e);
-            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: true });
-            pendingMouseMove = pointer;
-            flushMouseMove(true);
-            ws.send(JSON.stringify({ type: 'mouse_down', data: { button, ...withPointerContext(pointer) } }));
+        video.addEventListener('stalled', () => {
+            fallbackToFramesIfNeeded('stalled');
         });
 
-        canvas.addEventListener('mouseup', (e) => {
-            if (!isConnected || !ws) return;
-            e.preventDefault();
-            const button = ['left', 'middle', 'right'][e.button] || 'left';
-            const pointer = getPointerData(e);
-            setVirtualCursor(pointer.displayX, pointer.displayY, { visible: true, clicking: false });
-            pendingMouseMove = pointer;
-            flushMouseMove(true);
-            ws.send(JSON.stringify({ type: 'mouse_up', data: { button, ...withPointerContext(pointer) } }));
-        });
-
-        canvas.addEventListener('dblclick', (e) => {
-            e.preventDefault();
-        });
-
-        canvas.addEventListener('contextmenu', (e) => {
-            e.preventDefault();
-        });
-
-        canvas.addEventListener('mouseleave', () => {
-            if (!virtualCursorState.clicking) {
-                hideVirtualCursor();
+        video.addEventListener('pause', () => {
+            if (video.srcObject) {
+                fallbackToFramesIfNeeded('pause');
             }
+        });
+
+        video.addEventListener('emptied', () => {
+            fallbackToFramesIfNeeded('emptied');
         });
 
         // Keyboard events
         document.addEventListener('keydown', (e) => {
-            if (!isConnected || !ws) return;
+            if (!shouldHandleRemoteKeyboard(e)) return;
             e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') {
+                e.stopImmediatePropagation();
+            }
+            if (e.repeat || pressedRemoteKeys.has(e.key)) {
+                return;
+            }
+            pressedRemoteKeys.add(e.key);
             ws.send(JSON.stringify({ type: 'key_down', data: { key: e.key } }));
-        });
+        }, true);
 
         document.addEventListener('keyup', (e) => {
-            if (!isConnected || !ws) return;
+            if (!shouldHandleRemoteKeyboard(e)) return;
             e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') {
+                e.stopImmediatePropagation();
+            }
+            pressedRemoteKeys.delete(e.key);
             ws.send(JSON.stringify({ type: 'key_up', data: { key: e.key } }));
-        });
+        }, true);
 
         // Button events
         connectBtn.addEventListener('click', connect);
@@ -1261,11 +1855,25 @@
 
         // Prevent default behavior for all keys when canvas is focused
         document.body.addEventListener('keydown', (e) => {
-            if (isConnected) {
+            if (isConnected && keyboardCaptureActive && !isEditableTarget(e.target)) {
                 const keysToPrevent = ['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '];
                 if (keysToPrevent.includes(e.key)) {
                     e.preventDefault();
                 }
+            }
+        });
+
+        sshForm.addEventListener('focusin', () => {
+            deactivateKeyboardCapture();
+        });
+
+        window.addEventListener('blur', () => {
+            deactivateKeyboardCapture();
+        });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                deactivateKeyboardCapture();
             }
         });
 

@@ -1,5 +1,6 @@
 import { Body, Controller, Delete, Get, Post } from '@nestjs/common';
 import { execFile } from 'child_process';
+import { PerfLogService } from './perf-log.service';
 import { RemoteService } from './remote/remote.service';
 import { SshSessionConfig, SshTunnelService } from './ssh-tunnel/ssh-tunnel.service';
 
@@ -19,12 +20,14 @@ export class ConnectionController {
   constructor(
     private readonly sshTunnelService: SshTunnelService,
     private readonly remoteService: RemoteService,
+    private readonly perfLogService: PerfLogService,
   ) {}
 
   @Get('state')
   getState() {
     return {
       mode: this.sshTunnelService.hasSession() ? 'ssh' : 'direct',
+      transport: this.remoteService.getTransportState(),
       ssh: this.sshTunnelService.getState(),
       remoteStatus: this.remoteService.getCurrentStatus(),
       remote: this.remoteService.getDebugState(),
@@ -64,6 +67,7 @@ export class ConnectionController {
     return {
       ok: true,
       mode,
+      transport: this.remoteService.getTransportState(),
       remoteStatus,
       remote,
       possibleIssues,
@@ -113,6 +117,12 @@ export class ConnectionController {
     }
   }
 
+  @Post('client-metrics')
+  logClientMetrics(@Body() body: Record<string, unknown>) {
+    this.perfLogService.log('client_metric', body || {});
+    return { ok: true };
+  }
+
   @Post('ssh')
   async configureSsh(@Body() body: ConnectRequestBody) {
     const host = body.host?.trim();
@@ -130,6 +140,7 @@ export class ConnectionController {
     const isDirectHost = this.isDirectHost(host);
 
     if (isDirectHost) {
+      this.remoteService.setDirectHost(host);
       this.remoteService.disconnect();
       await this.sshTunnelService.clearSession();
       await this.remoteService.reconnect();
@@ -138,6 +149,7 @@ export class ConnectionController {
       return {
         ok: true,
         mode: 'direct',
+        transport: this.remoteService.getTransportState(),
         ssh: this.sshTunnelService.getState(),
         remoteStatus,
         remote: this.remoteService.getDebugState(),
@@ -167,14 +179,16 @@ export class ConnectionController {
       return {
         ok: true,
         mode: 'ssh',
+        transport: this.remoteService.getTransportState(),
         ssh: this.sshTunnelService.getState(),
         remoteStatus,
         remote: this.remoteService.getDebugState(),
       };
     } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
       return {
         ok: false,
-        message: 'SSH 连接失败，请检查主机、端口、用户名和密码',
+        message: detail ? `SSH 连接失败: ${detail}` : 'SSH 连接失败，请检查主机、端口、用户名和密码',
       };
     }
   }
@@ -187,6 +201,7 @@ export class ConnectionController {
     return {
       ok: true,
       mode: 'direct',
+      transport: this.remoteService.getTransportState(),
       ssh: this.sshTunnelService.getState(),
       remoteStatus: this.remoteService.getCurrentStatus(),
       remote: this.remoteService.getDebugState(),
@@ -195,7 +210,7 @@ export class ConnectionController {
 
   private isDirectHost(host: string): boolean {
     const normalizedHost = host.trim().toLowerCase();
-    return normalizedHost === 'localhost' || normalizedHost === '127.0.0.1';
+    return normalizedHost === 'localhost';
   }
 
   private getPermissionSettingsUrl(permission: 'screen-recording' | 'accessibility'): string {
