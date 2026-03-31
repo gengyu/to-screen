@@ -439,11 +439,11 @@
                 </div>
                 <div class="field">
                     <label for="sshUsername">SSH 用户名</label>
-                    <input id="sshUsername" type="text" placeholder="root">
+                    <input id="sshUsername" name="username" type="text" placeholder="root" autocomplete="username">
                 </div>
                 <div class="field">
                     <label for="sshPassword">SSH 密码</label>
-                    <input id="sshPassword" type="password" placeholder="仅保存在服务端内存">
+                    <input id="sshPassword" name="current-password" type="password" placeholder="仅保存在服务端内存" autocomplete="current-password">
                 </div>
                 <button class="btn" type="submit" id="saveSshBtn">保存并连接</button>
                 <button class="btn" type="button" id="clearSshBtn">清除 SSH</button>
@@ -1301,6 +1301,12 @@
                 username: sshUsernameInput.value.trim(),
                 password: sshPasswordInput.value
             };
+
+            if (payload.host !== 'localhost' && (!payload.username || !payload.password)) {
+                sshSummaryEl.textContent = 'SSH 用户名和密码不能为空';
+                handleStatus('error');
+                return;
+            }
 
             if (payload.host === 'localhost') {
                 const confirmed = window.confirm('检测到本机地址，将跳过 SSH 并切换为直连模式。是否继续？');

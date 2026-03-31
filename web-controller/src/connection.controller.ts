@@ -185,9 +185,10 @@ export class ConnectionController {
         remote: this.remoteService.getDebugState(),
       };
     } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
       return {
         ok: false,
-        message: 'SSH 连接失败，请检查主机、端口、用户名和密码',
+        message: detail ? `SSH 连接失败: ${detail}` : 'SSH 连接失败，请检查主机、端口、用户名和密码',
       };
     }
   }
