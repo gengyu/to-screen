@@ -56,7 +56,7 @@ export class RemoteService implements OnModuleInit {
     private configService: ConfigService,
     private sshTunnelService: SshTunnelService,
   ) {
-    this.directUrl = this.configService.get<string>('REMOTE_WS_URL', 'ws://localhost:8080');
+    this.directUrl = this.configService.get<string>('REMOTE_WS_URL', 'ws://localhost:8461');
     this.configuredTransport = parseStreamTransport(this.configService.get<string>('STREAM_TRANSPORT', 'webrtc'));
     this.remoteTransport = {
       configured: this.configuredTransport,
@@ -181,7 +181,7 @@ export class RemoteService implements OnModuleInit {
       this.directUrlOverride = nextUrl.toString();
     } catch (error) {
       this.logger.warn(`Failed to derive direct WebSocket URL from "${this.directUrl}", falling back to default port mapping.`);
-      this.directUrlOverride = `ws://${normalizedHost}:8080`;
+      this.directUrlOverride = `ws://${normalizedHost}:8461`;
     }
   }
 

@@ -1,7 +1,11 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { performance } from 'perf_hooks';
-import { MediaStream, RTCIceCandidate, RTCPeerConnection, RTCRtpSender, RTCSessionDescription, nonstandard } from '@roamhq/wrtc';
+// NOTE (Bun): type-only import. The native `@roamhq/wrtc` binding is loaded
+// lazily in `ensureMediaEngine()` so that `frames` mode (and process boot)
+// never touches it. wrtc calls `uv_async_init`, which Bun does not support
+// yet (oven-sh/bun#18546) and aborts the process on use.
+import type { MediaStream, RTCIceCandidate, RTCPeerConnection, RTCRtpSender, RTCSessionDescription, nonstandard } from '@roamhq/wrtc';
 import { PerfLogService } from '../perf-log.service';
 import { RawFrameData, ScreenService } from './screen.service';
 
@@ -47,8 +51,10 @@ export class WebRtcService implements OnModuleDestroy {
   private readonly logger = new Logger(WebRtcService.name);
   private readonly sessions = new Map<string, PeerSession>();
   private readonly signalCallbacks: Array<(payload: OutboundSignal) => void> = [];
-  private readonly videoSource = new nonstandard.RTCVideoSource({ isScreencast: true });
-  private readonly videoTrack = this.videoSource.createTrack();
+  // Lazily initialized native media engine (see note on the type-only import).
+  private wrtcModule: typeof import('@roamhq/wrtc') | null = null;
+  private videoSource: InstanceType<typeof nonstandard.RTCVideoSource> | null = null;
+  private videoTrack: ReturnType<InstanceType<typeof nonstandard.RTCVideoSource>['createTrack']> | null = null;
   private readonly iceServers: ParsedIceServer[];
   private readonly maxBitrate: number;
   private readonly maxFramerate: number;
@@ -83,10 +89,13 @@ export class WebRtcService implements OnModuleDestroy {
     this.maxBitrate = Number(this.configService.get<string>('WEBRTC_MAX_BITRATE', '4000000')) || 4000000;
     this.maxFramerate = Number(this.configService.get<string>('WEBRTC_MAX_FRAMERATE', '15')) || 15;
     this.minFrameIntervalMs = Math.max(1, Math.round(1000 / Math.max(1, this.maxFramerate)));
-    try {
-      (this.videoTrack as unknown as { contentHint?: string }).contentHint = 'text';
-    } catch {
-      // Ignore when contentHint is unavailable in the wrtc binding.
+    if (this.isBunRuntime()) {
+      this.logger.warn(
+        'Running on Bun: the native WebRTC media engine (@roamhq/wrtc) is incompatible with Bun ' +
+        '(unsupported uv_async_init, see oven-sh/bun#18546). `frames` transport works normally; ' +
+        'WebRTC offers will be rejected with a clear error instead of crashing the process. ' +
+        'Run screen-recorder on Node.js if you need WebRTC media.',
+      );
     }
   }
 
@@ -106,8 +115,49 @@ export class WebRtcService implements OnModuleDestroy {
       maxBitrate: this.maxBitrate,
       maxFramerate: this.maxFramerate,
       peerCount: this.sessions.size,
-      ready: true,
+      ready: this.videoTrack !== null,
     };
+  }
+
+  isMediaEngineReady(): boolean {
+    return this.videoTrack !== null;
+  }
+
+  private isBunRuntime(): boolean {
+    return (
+      typeof process !== 'undefined' &&
+      !!(process as unknown as { versions?: { bun?: string } }).versions?.bun
+    );
+  }
+
+  /**
+   * Load the native wrtc binding and create the shared video source/track.
+   * Must be called before any peer connection work. Refuses to run on Bun
+   * (throwing a catchable error) because constructing the engine aborts the
+   * Bun process (unsupported `uv_async_init`).
+   */
+  private async ensureMediaEngine(): Promise<void> {
+    if (this.wrtcModule && this.videoSource && this.videoTrack) {
+      return;
+    }
+    if (this.isBunRuntime()) {
+      throw new Error(
+        'WebRTC media engine (@roamhq/wrtc) is not compatible with the Bun runtime ' +
+        '(unsupported uv_async_init, see oven-sh/bun#18546). ' +
+        'Use STREAM_TRANSPORT=frames on Bun, or run screen-recorder on Node.js for WebRTC.',
+      );
+    }
+    const wrtc: typeof import('@roamhq/wrtc') = await import('@roamhq/wrtc');
+    const videoSource = new wrtc.nonstandard.RTCVideoSource({ isScreencast: true });
+    const videoTrack = videoSource.createTrack();
+    try {
+      (videoTrack as unknown as { contentHint?: string }).contentHint = 'text';
+    } catch {
+      // Ignore when contentHint is unavailable in the wrtc binding.
+    }
+    this.wrtcModule = wrtc;
+    this.videoSource = videoSource;
+    this.videoTrack = videoTrack;
   }
 
   async handleSignal(sessionId: string, signal: WebRtcSignal): Promise<void> {
@@ -162,14 +212,17 @@ export class WebRtcService implements OnModuleDestroy {
     this.clearFrameFlushTimer();
     this.stopRawFrameSubscription();
     this.closeAllSessions();
-    this.videoTrack.stop();
+    this.videoTrack?.stop();
   }
 
   private async handleOffer(sessionId: string, signal: WebRtcOfferSignal): Promise<void> {
     this.closeSession(sessionId);
+    await this.ensureMediaEngine();
+    const wrtc = this.wrtcModule!;
+    const videoTrack = this.videoTrack!;
     this.ensureRawFrameSubscription();
 
-    const peerConnection = new RTCPeerConnection({
+    const peerConnection = new wrtc.RTCPeerConnection({
       iceServers: this.iceServers,
     });
     this.perfLogService.log('webrtc_offer_received', {
@@ -179,9 +232,9 @@ export class WebRtcService implements OnModuleDestroy {
       maxFramerate: this.maxFramerate,
     });
 
-    const mediaStream = new MediaStream();
-    mediaStream.addTrack(this.videoTrack);
-    const sender = peerConnection.addTrack(this.videoTrack, mediaStream);
+    const mediaStream = new wrtc.MediaStream();
+    mediaStream.addTrack(videoTrack);
+    const sender = peerConnection.addTrack(videoTrack, mediaStream);
     await this.applySenderParameters(sender);
 
     peerConnection.onicecandidate = (event) => {
@@ -233,7 +286,7 @@ export class WebRtcService implements OnModuleDestroy {
 
     this.sessions.set(sessionId, { peerConnection, disconnectTimer: null });
 
-    await peerConnection.setRemoteDescription(new RTCSessionDescription({
+    await peerConnection.setRemoteDescription(new wrtc.RTCSessionDescription({
       type: 'offer',
       sdp: signal.sdp,
     }));
@@ -262,12 +315,18 @@ export class WebRtcService implements OnModuleDestroy {
       return;
     }
 
+    const wrtc = this.wrtcModule;
+    if (!wrtc) {
+      this.logger.warn(`Received ICE candidate for session ${sessionId} before the media engine was initialized`);
+      return;
+    }
+
     if (!candidate?.candidate) {
       await session.peerConnection.addIceCandidate(null);
       return;
     }
 
-    await session.peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+    await session.peerConnection.addIceCandidate(new wrtc.RTCIceCandidate(candidate));
   }
 
   private pushFrame(frame: RawFrameData): void {
@@ -328,6 +387,11 @@ export class WebRtcService implements OnModuleDestroy {
     this.pendingFrame = null;
 
     try {
+      const wrtc = this.wrtcModule;
+      const videoSource = this.videoSource;
+      if (!wrtc || !videoSource) {
+        return;
+      }
       const conversionStartedAt = performance.now();
       const evenFrame = this.ensureEvenFrame(frame);
       const rgbaFrame = {
@@ -336,8 +400,8 @@ export class WebRtcService implements OnModuleDestroy {
         data: new Uint8Array(evenFrame.data),
       };
       const i420Frame = this.getReusableI420Frame(evenFrame.width, evenFrame.height);
-      nonstandard.rgbaToI420(rgbaFrame, i420Frame);
-      this.videoSource.onFrame(i420Frame);
+      wrtc.nonstandard.rgbaToI420(rgbaFrame, i420Frame);
+      videoSource.onFrame(i420Frame);
       const conversionDoneAt = performance.now();
       this.lastFrameDeliveredAt = Date.now();
       const sourceAgeMs = this.lastFrameDeliveredAt - frame.timestamp;

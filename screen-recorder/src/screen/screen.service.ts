@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { performance } from 'perf_hooks';
-import * as screenshot from 'screenshot-desktop';
-import * as sharp from 'sharp';
+import screenshot from 'screenshot-desktop';
+import sharp from 'sharp';
 import { PerfLogService } from '../perf-log.service';
 import { FramePatchMetadata } from './frame-packet';
 

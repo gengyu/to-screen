@@ -26,8 +26,8 @@ export class SshService implements OnModuleInit, OnModuleDestroy {
 
   private startTunnel(): void {
     const host = this.configService.get<string>('SSH_HOST');
-    const localPort = this.configService.get<number>('LOCAL_PORT', 8080);
-    const remotePort = this.configService.get<number>('REMOTE_PORT', 9090);
+    const localPort = this.configService.get<number>('LOCAL_PORT', 8461);
+    const remotePort = this.configService.get<number>('REMOTE_PORT', 9461);
 
     if (!host || this.isDirectHost(host)) {
       return;

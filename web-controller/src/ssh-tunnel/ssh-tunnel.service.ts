@@ -35,8 +35,8 @@ export class SshTunnelService implements OnModuleDestroy {
   private readonly eventEmitter = new EventEmitter();
 
   constructor(private configService: ConfigService) {
-    this.localPort = this.configService.get<number>('TUNNEL_LOCAL_PORT', 18080);
-    this.remotePort = this.configService.get<number>('TUNNEL_REMOTE_PORT', 8080);
+    this.localPort = this.configService.get<number>('TUNNEL_LOCAL_PORT', 18461);
+    this.remotePort = this.configService.get<number>('TUNNEL_REMOTE_PORT', 8461);
   }
 
   async configureSession(config: SshSessionConfig): Promise<void> {

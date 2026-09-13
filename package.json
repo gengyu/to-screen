@@ -1,0 +1,17 @@
+{
+  "name": "to-screen",
+  "version": "1.0.0",
+  "description": "Remote screen control - Bun workspaces",
+  "private": true,
+  "license": "MIT",
+  "workspaces": [
+    "screen-recorder",
+    "web-controller"
+  ],
+  "scripts": {
+    "dev:recorder": "bun --watch screen-recorder/src/main.ts",
+    "dev:controller": "bun --watch web-controller/src/main.ts",
+    "start:recorder": "bun screen-recorder/src/main.ts",
+    "start:controller": "bun web-controller/src/main.ts"
+  }
+}

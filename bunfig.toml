@@ -1,0 +1,3 @@
+[install]
+# Native modules used by screen capture / SSH need postinstall scripts
+trustedDependencies = ["sharp", "ssh2", "cpu-features", "@nestjs/core", "@nut-tree/nut-js", "libnut-core", "screenshot-desktop"]

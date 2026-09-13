@@ -1,18 +1,18 @@
 {
   "name": "screen-recorder",
   "version": "1.0.0",
-  "description": "Screen recording and control server with SSH tunnel - NestJS",
+  "description": "Screen recording and control server with SSH tunnel - NestJS on Bun",
   "author": "",
   "private": true,
   "license": "MIT",
   "scripts": {
-    "build": "nest build",
-    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
-    "start": "nest start",
-    "start:dev": "nest start --watch",
-    "start:debug": "nest start --debug --watch",
-    "start:prod": "node dist/main",
-    "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix"
+    "dev": "PORT_NUM=$(grep -E '^PORT=[0-9]+' .env 2>/dev/null | cut -d= -f2); PORT_NUM=${PORT_NUM:-8461}; lsof -tiTCP:$PORT_NUM 2>/dev/null | xargs kill -9 2>/dev/null; bun --watch src/main.ts",
+    "start": "bun src/main.ts",
+    "build": "rm -rf dist && bun build src/main.ts --outdir dist --target bun --packages external",
+    "start:prod": "bun dist/main.js",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write \"src/**/*.ts\"",
+    "lint": "eslint \"src/**/*.ts\" --fix"
   },
   "dependencies": {
     "@nestjs/common": "^10.0.0",
@@ -33,14 +33,12 @@
     "ws": "^8.14.2"
   },
   "devDependencies": {
-    "@nestjs/cli": "^10.0.0",
-    "@nestjs/schematics": "^10.0.0",
     "@nestjs/testing": "^10.0.0",
     "@types/express": "^4.17.17",
     "@types/node": "^20.3.1",
     "@types/sharp": "^0.32.0",
     "@types/ws": "^8.5.8",
-    "ts-node": "^10.9.1",
+    "bun-types": "^1.1.0",
     "typescript": "^5.1.3"
   }
 }
